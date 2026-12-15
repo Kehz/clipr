@@ -1,1 +1,8 @@
+# Rust build output
 /target
+**/*.rs.bk
+
+# Editor / OS files
+*.swp
+Thumbs.db
+.DS_Store

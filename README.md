@@ -1,30 +1,36 @@
 # Clipr
 
-A lightweight Windows clip recorder + editor in Rust (egui UI, FFmpeg for capture/encoding).
+A lightweight Windows clip recorder and editor written in Rust (egui UI, FFmpeg for capture and encoding).
 
 ## Features
-- **Replay buffer**: always recording in the background; a hotkey saves the last N seconds (instant, lossless stitch).
-- **Manual recording**: start/stop with a hotkey. Works with or without the replay buffer running.
-- **Capture**: a full monitor (DXGI Desktop Duplication, GPU) or a single window (by title).
-- **Audio**: system audio (WASAPI loopback) and/or microphone, as one mixed track or **separate tracks**
-  (track 1 = mix, 2 = system, 3 = mic).
-- **GPU encoding**: auto-picks NVENC → AMF → QuickSync → x264.
-- **Editor**: trim start/end, cut out middle sections, keep a selection, merge/reorder clips, undo/redo,
-  per-track volume, export by quality or **target file size** (Discord 10 MB etc.), or fast lossless copy.
-- **Configurable**: hotkeys (click *Set* and press a combo) and save folder (Settings tab).
+
+**Recording**
+- **Replay buffer** kept in RAM: a hotkey saves the last N seconds instantly (stream copy, no re-encode).
+- **Manual recording**: start/stop with a hotkey, with or without the replay buffer running.
+- **Capture** a full monitor or a single window via Windows Graphics Capture (FFmpeg 8.1+; falls back to
+  Desktop Duplication / GDI on older FFmpeg). Captures at 2x the output rate so clips are a true 60 fps.
+- **GPU encoding** (NVENC / AMF / Quick Sync, CPU fallback) in **H.264, HEVC or AV1**.
+- **Audio**: system audio (WASAPI loopback) and microphone, mixed or as separate tracks
+  (track 1 = mix, 2 = system, 3 = mic), with per-source volume and **RNNoise noise suppression** for the mic.
+
+**Clips & editor**
+- Clips list with thumbnails and durations, split into **Recordings** and **Edited clips**.
+- Delete to the Recycle Bin.
+- Editor: thumbnail timeline with ruler, drag-to-select, trim, cut, keep-only, merge/reorder clips, undo/redo.
+- Preview playback with sound, in sync.
+- Export by quality or **target file size** (e.g. under 10 MB for Discord), or fast lossless copy.
+  Exports keep a fresh mix as track 1 plus the separate tracks, and go to `Clips\Edited`.
 
 ## Setup
-1. Install FFmpeg 6.0+ (Desktop Duplication `ddagrab` needs ≥ 6.0). Easiest:
-   `winget install Gyan.FFmpeg`, or download a "full" build from https://www.gyan.dev/ffmpeg/builds/.
-   Clipr looks for `ffmpeg.exe` + `ffprobe.exe` next to `clipr.exe`, in `ffmpeg\bin` next to it, on PATH,
-   or in the folder set in Settings.
-2. Build & run:
+1. Install FFmpeg 8.1+ (`winget install Gyan.FFmpeg`). Clipr finds it next to `clipr.exe`, in winget's
+   install folder, on PATH, or in the folder set under Settings → Advanced.
+2. Build and run:
    ```
    cargo run --release
    ```
    The release exe is `target\release\clipr.exe` (no console window).
 
-## Default hotkeys
+## Default hotkeys (change in Settings)
 | Action | Default |
 |---|---|
 | Save replay | Ctrl+Shift+F10 |
@@ -32,22 +38,18 @@ A lightweight Windows clip recorder + editor in Rust (egui UI, FFmpeg for captur
 | Replay buffer on / off | Ctrl+Shift+F11 |
 
 ## Editor keys
-Space play/pause (rough preview, no audio) · ←/→ step a frame (Shift = 1 s) · I / O set in/out ·
-Del cut in→out · Ctrl+Z / Ctrl+Y undo/redo. Click or drag on the timeline to scrub.
+Space play/pause · ←/→ step a frame (Shift = 1 s) · I / O set in/out · Del cut selection ·
+double-click the selection to keep only it · Ctrl+Z / Ctrl+Y undo/redo · Esc back to clips.
 
 ## How it works
-- `recorder.rs`: one FFmpeg process writes 1-second MPEG-TS segments to `%TEMP%\clipr-buffer` plus a
-  CSV of finished segments. Saving a replay stitches the newest segments with `-c copy`. Manual recording
-  "pins" segments from the press so they aren't pruned. Stopping sends `q` so the last segment is complete.
-- `audio.rs`: cpal captures system audio (loopback) and mic, streaming PCM into FFmpeg over localhost TCP.
-  Loopback is silent-padded so audio stays in sync when nothing is playing.
-- `editor.rs`: a non-destructive list of (file, in, out) pieces. Export builds one FFmpeg filter graph
-  (scale/pad/fps → concat, per-track volume/mix) with progress reporting.
+- `recorder.rs`: one FFmpeg process captures and streams MPEG-TS over a pipe. Clipr keeps it in RAM split at
+  keyframes (one per second); saving remuxes the newest chunks to MP4. Manual recordings stream to a temp file.
+- `audio.rs`: cpal captures system audio (loopback) and mic; Clipr resamples, applies volume/noise
+  suppression, mixes, and sends FFmpeg a single paced 48 kHz stream (so audio never stalls the video).
+- `editor.rs`: non-destructive timeline of (file, in, out) pieces; export builds one FFmpeg filter graph.
+- `preview_audio.rs` / `preview_video.rs`: editor playback. `thumbs.rs`: cached clip thumbnails.
 - Settings live in `%APPDATA%\clipr\config.json`.
 
-## Known limits / ideas
-- Window capture uses GDI: some games (exclusive fullscreen / DirectX) show black. Use monitor
-  capture with borderless windowed instead.
-- Editor preview decodes frames on demand (no audio); use *Play* to open in your player.
-- Next ideas: tray icon, on-screen "clip saved" toast, Windows.Graphics.Capture for window capture,
-  thumbnails in the Clips list, HEVC/AV1 output.
+## Tests
+`cargo test` runs the quick tests. Some tests need FFmpeg or sample media and are marked `#[ignore]`;
+run them with `cargo test -- --ignored`.
