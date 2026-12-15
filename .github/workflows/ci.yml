@@ -1,8 +1,10 @@
-name: Build check
+name: Checks
 
+# Runs on every push and pull request: formatting, lints, tests (including the audio pipe into a
+# real FFmpeg), a release build, and an install/uninstall of the installer.
 on:
   push:
-    branches-ignore: [main]
+  pull_request:
   workflow_dispatch:
 
 jobs:
@@ -11,15 +13,40 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
-      - name: Build
+
+      - name: Formatting
+        run: cargo fmt --check
+
+      - name: Lints
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Get FFmpeg (for the tests)
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile ffmpeg.zip
+          Expand-Archive ffmpeg.zip -DestinationPath ffmpeg-dl
+          $bin = (Get-ChildItem ffmpeg-dl -Recurse -Filter ffmpeg.exe | Select-Object -First 1).DirectoryName
+          $bin >> $env:GITHUB_PATH
+
+      - name: Tests
+        run: cargo test --locked
+
+      - name: Audio pipe into FFmpeg
+        run: cargo test --locked pipe_ -- --ignored --nocapture
+
+      - name: Release build
         run: cargo build --release --locked
+
       - name: Check the icon is embedded
         shell: pwsh
         run: |
           Add-Type -AssemblyName System.Drawing
           $ico = [System.Drawing.Icon]::ExtractAssociatedIcon("$PWD/target/release/clipr.exe")
           "exe icon: $($ico.Width)x$($ico.Height)"
+
       - name: Check the installer script compiles
         shell: pwsh
         run: |
@@ -34,6 +61,7 @@ jobs:
           & $iscc /Q "/DAppVersion=0.0.1" "/DSourceDir=$PWD\dist" installer\clipr.iss
           if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed" }
           Get-ChildItem out | Select-Object Name, Length
+
       - name: Silent install, then uninstall
         shell: pwsh
         run: |

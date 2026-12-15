@@ -62,6 +62,10 @@ pub struct Config {
     pub tray_tip_shown: bool,
     /// Look for a newer release on GitHub at startup (and twice a day while running).
     pub check_updates: bool,
+    /// Capture whichever monitor a fullscreen game is on (instead of `monitor_index`).
+    pub auto_monitor: bool,
+    /// Start clip file names with the game's name instead of "Replay"/"Recording".
+    pub name_clips_after_game: bool,
 
     pub hotkey_save_replay: String,
     pub hotkey_toggle_record: String,
@@ -70,9 +74,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        let output_dir = dirs::video_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("Clipr");
+        let output_dir = dirs::video_dir().unwrap_or_else(|| PathBuf::from(".")).join("Clipr");
         Self {
             ffmpeg_dir: String::new(),
             output_dir,
@@ -99,6 +101,8 @@ impl Default for Config {
             close_to_tray: true,
             tray_tip_shown: false,
             check_updates: true,
+            auto_monitor: false,
+            name_clips_after_game: true,
             hotkey_save_replay: "Ctrl+Shift+F10".into(),
             hotkey_toggle_record: "Ctrl+Shift+F9".into(),
             hotkey_toggle_replay: "Ctrl+Shift+F11".into(),
@@ -108,17 +112,11 @@ impl Default for Config {
 
 impl Config {
     fn path() -> PathBuf {
-        dirs::config_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("clipr")
-            .join("config.json")
+        dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("clipr").join("config.json")
     }
 
     pub fn load() -> Self {
-        std::fs::read_to_string(Self::path())
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        std::fs::read_to_string(Self::path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
     }
 
     pub fn save(&self) {

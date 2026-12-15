@@ -103,8 +103,7 @@ impl AudioPreview {
                     let graph = if seg.tracks.len() == 1 {
                         format!("[0:a:{}]volume={:.3}[out]", seg.tracks[0].0, seg.tracks[0].1)
                     } else {
-                        let mut g: Vec<String> =
-                            seg.tracks.iter().map(|(k, v)| format!("[0:a:{k}]volume={v:.3}[t{k}]")).collect();
+                        let mut g: Vec<String> = seg.tracks.iter().map(|(k, v)| format!("[0:a:{k}]volume={v:.3}[t{k}]")).collect();
                         let ins: String = seg.tracks.iter().map(|(k, _)| format!("[t{k}]")).collect();
                         g.push(format!("{ins}amix=inputs={}:normalize=0[out]", seg.tracks.len()));
                         g.join(";")

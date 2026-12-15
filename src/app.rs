@@ -3,11 +3,11 @@ use crate::config::{AudioLayout, CaptureTarget, Config};
 use crate::editor::{self, ExportOpts, SharedExport, SizeMode, Timeline};
 use crate::ffmpeg::{self, Tools};
 use crate::recorder::{Event, Recorder};
+use crate::theme::{self, icon};
 use crate::tray::{Tray, TrayCmd};
 use crate::updater::{self, Release};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::winutil;
-use crate::theme::{self, icon};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 mod clips;
 mod editor_ui;
@@ -47,7 +47,11 @@ enum UpdateState {
     Checking,
     UpToDate,
     Available(Release),
-    Downloading { rel: Release, done: Arc<AtomicU64>, cancel: Arc<AtomicBool> },
+    Downloading {
+        rel: Release,
+        done: Arc<AtomicU64>,
+        cancel: Arc<AtomicBool>,
+    },
     /// Downloaded; the UI thread starts the installer and quits.
     Ready(PathBuf),
     Failed(String),
@@ -79,7 +83,9 @@ enum Drag {
     In,
     Out,
     /// Dragging across the bar to select a region; `anchor` is where the drag began.
-    Select { anchor: f64 },
+    Select {
+        anchor: f64,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -148,6 +154,7 @@ pub struct ClipApp {
     hk_error: Option<String>,
     // settings lists
     windows: Vec<String>,
+    monitors: Vec<winutil::Monitor>,
     out_devices: Vec<String>,
     in_devices: Vec<String>,
     // clips + editor
@@ -184,6 +191,10 @@ pub struct ClipApp {
     toast: Option<(PathBuf, Instant)>,
     clip_search: String,
     clip_sort: SortBy,
+    // auto monitor
+    capture_monitor: Option<u32>,
+    last_monitor_check: Option<Instant>,
+    restart_after_stop: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -288,6 +299,7 @@ impl ClipApp {
             capturing_hotkey: None,
             hk_error: None,
             windows: Vec::new(),
+            monitors: winutil::list_monitors(),
             out_devices: audio::list_devices(Kind::System),
             in_devices: audio::list_devices(Kind::Mic),
             clips: Vec::new(),
@@ -340,6 +352,9 @@ impl ClipApp {
             toast: None,
             clip_search: String::new(),
             clip_sort: SortBy::Newest,
+            capture_monitor: None,
+            last_monitor_check: None,
+            restart_after_stop: false,
         };
         app.register_hotkeys();
         app.refresh_clips();
@@ -366,7 +381,9 @@ impl ClipApp {
     }
 
     fn msg(&mut self, s: impl Into<String>, err: bool) {
-        self.log.push((Instant::now(), s.into(), err));
+        let s = s.into();
+        crate::logfile::write(&s, err);
+        self.log.push((Instant::now(), s, err));
         if self.log.len() > 50 {
             self.log.remove(0);
         }
@@ -395,7 +412,9 @@ impl ClipApp {
             match HotKey::from_str(s) {
                 Ok(hk) => match m.register(hk) {
                     Ok(()) => self.hk_registered.push((hk, action)),
-                    Err(_) => errors.push(format!("{s} is already used by another app (NVIDIA/AMD overlays often use Alt+F9/F10). Pick another in Settings.")),
+                    Err(_) => errors.push(format!(
+                        "{s} is already used by another app (NVIDIA/AMD overlays often use Alt+F9/F10). Pick another in Settings."
+                    )),
                 },
                 Err(e) => errors.push(format!("{s}: {e}")),
             }
@@ -416,7 +435,11 @@ impl ClipApp {
             Action::SaveReplay => self.save_replay(),
             Action::ToggleRecord => self.toggle_record(),
             Action::ToggleReplay => {
-                if self.replay_running() { self.stop_capture() } else { self.start_replay() }
+                if self.replay_running() {
+                    self.stop_capture()
+                } else {
+                    self.start_replay()
+                }
             }
         }
     }
@@ -466,9 +489,18 @@ impl ClipApp {
             self.msg("Pick a window to capture in Settings first.", true);
             return false;
         }
-        match Recorder::start(tools, self.cfg.clone(), encoder.clone(), self.events_tx.clone()) {
+        let mut cfg = self.cfg.clone();
+        if cfg.auto_monitor && cfg.target == CaptureTarget::Monitor {
+            // follow the game: capture the monitor a fullscreen app is on (else the chosen one)
+            if let Some(m) = winutil::foreground_app().filter(|a| a.fullscreen).and_then(|a| a.monitor) {
+                cfg.monitor_index = m as u32;
+            }
+        }
+        let monitor = cfg.monitor_index;
+        match Recorder::start(tools, cfg, encoder.clone(), self.events_tx.clone()) {
             Ok(r) => {
                 self.rec = Some(r);
+                self.capture_monitor = Some(monitor);
                 self.msg(format!("Capture started ({encoder})."), false);
                 true
             }
@@ -495,7 +527,7 @@ impl ClipApp {
     fn save_replay(&mut self) {
         match &self.rec {
             Some(r) if !self.auto_stop => {
-                r.save_replay();
+                r.save_replay(self.clip_name());
                 self.msg("Saving replay…", false);
             }
             _ => self.msg("Replay buffer is off; turn it on first.", true),
@@ -522,9 +554,36 @@ impl ClipApp {
                     return;
                 }
             }
-            self.rec.as_ref().unwrap().begin_manual();
+            let name = self.clip_name();
+            self.rec.as_ref().unwrap().begin_manual(name);
             self.rec_started = Some(Instant::now());
             winutil::beep();
+        }
+    }
+
+    /// The game's name for the clip's file name (when that setting is on and a game is in front).
+    fn clip_name(&self) -> Option<String> {
+        if !self.cfg.name_clips_after_game {
+            return None;
+        }
+        winutil::foreground_app().map(|a| winutil::file_safe_name(&a.name)).filter(|n| !n.is_empty())
+    }
+
+    /// Auto monitor: if a fullscreen game is on a different monitor than the one being captured,
+    /// restart the replay buffer there. Checked every couple of seconds.
+    fn follow_game_monitor(&mut self) {
+        if !(self.cfg.auto_monitor && self.cfg.target == CaptureTarget::Monitor && self.replay_running() && !self.manual_running()) {
+            return;
+        }
+        if self.last_monitor_check.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
+            return;
+        }
+        self.last_monitor_check = Some(Instant::now());
+        let Some(m) = winutil::foreground_app().filter(|a| a.fullscreen).and_then(|a| a.monitor) else { return };
+        if self.capture_monitor != Some(m as u32) {
+            self.msg(format!("Your game is on monitor {}: switching the capture to it.", m + 1), false);
+            self.stop_capture();
+            self.restart_after_stop = true;
         }
     }
 
@@ -555,6 +614,9 @@ impl ClipApp {
                         // The active recorder died on its own.
                         self.rec = None;
                         self.auto_stop = false;
+                    }
+                    if std::mem::take(&mut self.restart_after_stop) && self.rec.is_none() {
+                        self.start_replay();
                     }
                 }
             }
@@ -691,11 +753,19 @@ impl ClipApp {
                         if updater::is_installed() && rel.setup.is_some() {
                             let busy = self.manual_running();
                             let b = ui.add_enabled(!busy, egui::Button::new(RichText::new("Update now").strong()));
-                            let b = if busy { b.on_disabled_hover_text("Finish your recording first.") } else { b.on_hover_text("Downloads the update, closes Clipr, installs it and opens the new version.") };
+                            let b = if busy {
+                                b.on_disabled_hover_text("Finish your recording first.")
+                            } else {
+                                b.on_hover_text("Downloads the update, closes Clipr, installs it and opens the new version.")
+                            };
                             if b.clicked() {
                                 self.start_update();
                             }
-                        } else if ui.button("Download").on_hover_text("Opens the release page. Use the setup .exe to get automatic updates.").clicked() {
+                        } else if ui
+                            .button("Download")
+                            .on_hover_text("Opens the release page. Use the setup .exe to get automatic updates.")
+                            .clicked()
+                        {
                             updater::open_url(&rel.page);
                         }
                     });
@@ -704,12 +774,16 @@ impl ClipApp {
                     let total = rel.setup.as_ref().map(|s| s.1).unwrap_or(0).max(1);
                     ui.label(format!("Downloading Clipr {}…", rel.version));
                     let frac = (*done as f32 / total as f32).clamp(0.0, 1.0);
-                    ui.add(egui::ProgressBar::new(frac).desired_width(220.0).text(format!("{:.0} / {:.0} MB", *done as f64 / 1e6, total as f64 / 1e6)));
+                    ui.add(egui::ProgressBar::new(frac).desired_width(220.0).text(format!(
+                        "{:.0} / {:.0} MB",
+                        *done as f64 / 1e6,
+                        total as f64 / 1e6
+                    )));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Cancel").clicked() {
-                            if let UpdateState::Downloading { cancel, .. } = &*self.update.lock().unwrap() {
-                                cancel.store(true, Ordering::Relaxed);
-                            }
+                        if ui.button("Cancel").clicked()
+                            && let UpdateState::Downloading { cancel, .. } = &*self.update.lock().unwrap()
+                        {
+                            cancel.store(true, Ordering::Relaxed);
                         }
                     });
                 }
@@ -752,20 +826,36 @@ impl ClipApp {
                 // the editor is opened from Clips, so Clips stays highlighted while editing
                 let mut current = if self.tab == Tab::Editor { Tab::Clips } else { self.tab };
                 let before = current;
-                theme::segmented(ui, &mut current, &[(Tab::Record, "Record".into()), (Tab::Clips, "Clips".into()), (Tab::Settings, "Settings".into())]);
+                theme::segmented(
+                    ui,
+                    &mut current,
+                    &[(Tab::Record, "Record".into()), (Tab::Clips, "Clips".into()), (Tab::Settings, "Settings".into())],
+                );
                 if current != before {
                     self.go(current);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if self.manual_running() {
                         let secs = self.rec_started.map(|t| t.elapsed().as_secs()).unwrap_or(0);
-                        theme::pill(ui, &format!("REC {}:{:02}", secs / 60, secs % 60), theme::RED_TEXT, theme::RED.gamma_multiply(0.18), true);
+                        theme::pill(
+                            ui,
+                            &format!("REC {}:{:02}", secs / 60, secs % 60),
+                            theme::RED_TEXT,
+                            theme::RED.gamma_multiply(0.18),
+                            true,
+                        );
                         // redraw just in time for the timer's next second, not continuously
                         let ms = self.rec_started.map(|t| t.elapsed().as_millis() as u64 % 1000).unwrap_or(0);
                         ui.ctx().request_repaint_after(Duration::from_millis(1000 - ms + 5));
                     }
                     if self.replay_running() {
-                        theme::pill(ui, &format!("Buffer on · {} s", self.cfg.replay_seconds), theme::GREEN, theme::GREEN.gamma_multiply(0.14), true);
+                        theme::pill(
+                            ui,
+                            &format!("Buffer on · {} s", self.cfg.replay_seconds),
+                            theme::GREEN,
+                            theme::GREEN.gamma_multiply(0.14),
+                            true,
+                        );
                     } else if !self.manual_running() {
                         theme::pill(ui, "Idle", theme::MUTED, theme::SURFACE, true);
                     }
@@ -828,18 +918,33 @@ impl ClipApp {
                             }
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 2.0;
-                                ui.label(RichText::new(format!("{}  Clip saved", icon::CHECK_CIRCLE)).font(theme::semibold(14.0)).color(theme::TEXT));
+                                ui.label(
+                                    RichText::new(format!("{}  Clip saved", icon::CHECK_CIRCLE))
+                                        .font(theme::semibold(14.0))
+                                        .color(theme::TEXT),
+                                );
                                 let dur = self.thumbs.get(ui.ctx(), &path).map(|(_, d)| fmt_duration(d)).unwrap_or_default();
-                                ui.label(RichText::new(format!("{dur}{}{}", if dur.is_empty() { "" } else { " · " }, fmt_size(size))).size(12.0).color(theme::MUTED));
+                                ui.label(
+                                    RichText::new(format!("{dur}{}{}", if dur.is_empty() { "" } else { " · " }, fmt_size(size)))
+                                        .size(12.0)
+                                        .color(theme::MUTED),
+                                );
                             });
                             ui.add_space(10.0);
-                            if ui.add(egui::Label::new(RichText::new("Edit").font(theme::semibold(13.0)).color(theme::RED_TEXT)).sense(egui::Sense::click()))
+                            if ui
+                                .add(
+                                    egui::Label::new(RichText::new("Edit").font(theme::semibold(13.0)).color(theme::RED_TEXT))
+                                        .sense(egui::Sense::click()),
+                                )
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .clicked()
                             {
                                 edit = true;
                             }
-                            if ui.add(egui::Label::new(RichText::new(icon::X).size(14.0).color(theme::MUTED)).sense(egui::Sense::click())).clicked() {
+                            if ui
+                                .add(egui::Label::new(RichText::new(icon::X).size(14.0).color(theme::MUTED)).sense(egui::Sense::click()))
+                                .clicked()
+                            {
                                 close = true;
                             }
                         });
@@ -862,9 +967,14 @@ impl ClipApp {
             ui.set_width(380.0);
             ui.heading("Keep Clipr running?");
             ui.add_space(6.0);
-            ui.label("Clipr can keep running in the system tray when you close the window, so your hotkeys and replay buffer keep working.");
+            ui.label(
+                "Clipr can keep running in the system tray when you close the window, so your hotkeys and replay buffer keep working.",
+            );
             ui.add_space(4.0);
-            ui.label(RichText::new("Click the tray icon to open Clipr again, or right-click it to quit. You can change this in Settings.").weak());
+            ui.label(
+                RichText::new("Click the tray icon to open Clipr again, or right-click it to quit. You can change this in Settings.")
+                    .weak(),
+            );
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 if ui.button(RichText::new("Keep running in the tray").strong()).clicked() {
@@ -923,7 +1033,7 @@ impl ClipApp {
                 }
             }
         }
-        v.sort_by(|a, b| b.modified.cmp(&a.modified));
+        v.sort_by_key(|c| std::cmp::Reverse(c.modified));
         self.clips = v;
     }
 
@@ -1010,11 +1120,7 @@ fn fmt_duration(t: f64) -> String {
 }
 
 fn fmt_size(b: u64) -> String {
-    if b >= 1 << 30 {
-        format!("{:.2} GB", b as f64 / (1u64 << 30) as f64)
-    } else {
-        format!("{:.1} MB", b as f64 / (1u64 << 20) as f64)
-    }
+    if b >= 1 << 30 { format!("{:.2} GB", b as f64 / (1u64 << 30) as f64) } else { format!("{:.1} MB", b as f64 / (1u64 << 20) as f64) }
 }
 
 /// Ask GitHub for a newer release. `manual` = the user clicked "Check now" (show errors).
@@ -1027,8 +1133,20 @@ fn run_update_check(update: &Arc<Mutex<UpdateState>>, ctx: &egui::Context, manua
     }
     *st = match res {
         Ok(Some(rel)) => UpdateState::Available(rel),
-        Ok(None) => if manual { UpdateState::UpToDate } else { UpdateState::Idle },
-        Err(e) => if manual { UpdateState::Failed(e) } else { UpdateState::Idle },
+        Ok(None) => {
+            if manual {
+                UpdateState::UpToDate
+            } else {
+                UpdateState::Idle
+            }
+        }
+        Err(e) => {
+            if manual {
+                UpdateState::Failed(e)
+            } else {
+                UpdateState::Idle
+            }
+        }
     };
     drop(st);
     ctx.request_repaint();
@@ -1056,6 +1174,10 @@ fn reveal_path(p: &Path) {
 impl eframe::App for ClipApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_events();
+        if self.cfg.auto_monitor && self.replay_running() {
+            self.follow_game_monitor();
+            ctx.request_repaint_after(Duration::from_secs(2)); // keep checking, even in the tray
+        }
         // No periodic redraws: recorder events and hotkeys wake the UI themselves.
         let _ = ctx;
     }
@@ -1120,4 +1242,3 @@ impl eframe::App for ClipApp {
         self.shutdown_capture();
     }
 }
-

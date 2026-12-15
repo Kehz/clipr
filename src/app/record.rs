@@ -80,7 +80,7 @@ impl ClipApp {
 
     fn record_main(&mut self, ui: &mut egui::Ui, w: f32) {
         // ---- preview
-        let h = (w * 9.0 / 16.0).min(440.0).max(220.0);
+        let h = (w * 9.0 / 16.0).clamp(220.0, 440.0);
         let (rect, _) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::hover());
         ui.painter().rect_filled(rect, 16.0, theme::SURFACE);
         let det = self.detect.lock().unwrap().clone();
@@ -112,7 +112,14 @@ impl ClipApp {
             let tl = rect.left_top() + egui::vec2(16.0, 16.0);
             let badge = if manual {
                 let secs = self.rec_started.map(|t| t.elapsed().as_secs()).unwrap_or(0);
-                theme::overlay_badge(ui, tl, egui::Align2::LEFT_TOP, &format!("● REC {}:{:02}", secs / 60, secs % 60), theme::semibold(12.0), theme::RED_TEXT)
+                theme::overlay_badge(
+                    ui,
+                    tl,
+                    egui::Align2::LEFT_TOP,
+                    &format!("● REC {}:{:02}", secs / 60, secs % 60),
+                    theme::semibold(12.0),
+                    theme::RED_TEXT,
+                )
             } else {
                 theme::overlay_badge(ui, tl, egui::Align2::LEFT_TOP, "● LIVE", theme::semibold(12.0), theme::GREEN)
             };
@@ -144,7 +151,14 @@ impl ClipApp {
                     ui.painter().galley(r.min + egui::vec2(14.0, 11.0 + gh), g2, theme::TEXT);
                 }
                 let mb = rec.buffer_bytes() as f64 / 1e6;
-                theme::overlay_badge(ui, rect.right_bottom() + egui::vec2(-16.0, -16.0), egui::Align2::RIGHT_BOTTOM, &format!("{mb:.0} MB in memory"), theme::regular(12.0), theme::SUBTLE);
+                theme::overlay_badge(
+                    ui,
+                    rect.right_bottom() + egui::vec2(-16.0, -16.0),
+                    egui::Align2::RIGHT_BOTTOM,
+                    &format!("{mb:.0} MB in memory"),
+                    theme::regular(12.0),
+                    theme::SUBTLE,
+                );
             }
         }
 
@@ -199,7 +213,11 @@ impl ClipApp {
             ui.add_space(12.0);
             theme::card(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("{}  Something went wrong", icon::WARNING)).font(theme::semibold(14.0)).color(theme::RED_TEXT));
+                    ui.label(
+                        RichText::new(format!("{}  Something went wrong", icon::WARNING))
+                            .font(theme::semibold(14.0))
+                            .color(theme::RED_TEXT),
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if theme::icon_button(ui, icon::X, "Dismiss", Kind::Grey, true).clicked() {
                             self.errors_dismissed = i + 1;
@@ -216,6 +234,16 @@ impl ClipApp {
 
         ui.add_space(12.0);
         egui::CollapsingHeader::new(RichText::new("Log").color(theme::MUTED)).default_open(false).show(ui, |ui| {
+            if ui
+                .add(
+                    egui::Label::new(RichText::new(format!("{}  Open the full log file", icon::OPEN)).size(12.0).color(theme::BLUE))
+                        .sense(egui::Sense::click()),
+                )
+                .on_hover_text(crate::logfile::path().display().to_string())
+                .clicked()
+            {
+                reveal_path(&crate::logfile::path());
+            }
             egui::ScrollArea::vertical().id_salt("log").max_height(220.0).stick_to_bottom(true).show(ui, |ui| {
                 for (t, m, err) in &self.log {
                     let c = if *err { theme::RED_TEXT } else { theme::MUTED };
@@ -227,6 +255,10 @@ impl ClipApp {
 
     fn target_label(&self) -> String {
         match self.cfg.target {
+            CaptureTarget::Monitor if self.cfg.auto_monitor => match self.capture_monitor {
+                Some(m) if self.rec.is_some() => format!("Monitor {} (auto)", m + 1),
+                _ => "Auto (follows your game)".to_string(),
+            },
             CaptureTarget::Monitor => format!("Monitor {}", self.cfg.monitor_index + 1),
             CaptureTarget::Window if self.cfg.window_title.is_empty() => "Window (none picked)".to_string(),
             CaptureTarget::Window => self.cfg.window_title.clone(),
@@ -290,7 +322,10 @@ impl ClipApp {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let name = self.cfg.output_dir.file_name().unwrap_or_default().to_string_lossy().to_string();
                     let r = ui
-                        .add(egui::Label::new(RichText::new(format!("{}  {name}", icon::FOLDER)).color(theme::TEXT)).sense(egui::Sense::click()))
+                        .add(
+                            egui::Label::new(RichText::new(format!("{}  {name}", icon::FOLDER)).color(theme::TEXT))
+                                .sense(egui::Sense::click()),
+                        )
                         .on_hover_text(format!("{}\nClick to open", self.cfg.output_dir.display()))
                         .on_hover_cursor(egui::CursorIcon::PointingHand);
                     if r.clicked() {
@@ -339,7 +374,10 @@ impl ClipApp {
                             ui.add_space(6.0);
                             // "Replay · Dec 14, 21:08" → "Replay · 21:08" + "Dec 14 · 0:13 · 50.7 MB"
                             let title = clip_title(&p);
-                            let (top, date) = match title.split_once(" · ").and_then(|(k, rest)| rest.rsplit_once(", ").map(|(d, t)| (format!("{k} · {t}"), format!("{d} · ")))) {
+                            let (top, date) = match title
+                                .split_once(" · ")
+                                .and_then(|(k, rest)| rest.rsplit_once(", ").map(|(d, t)| (format!("{k} · {t}"), format!("{d} · "))))
+                            {
                                 Some(x) => x,
                                 None => (title, String::new()),
                             };
@@ -375,15 +413,13 @@ pub(super) fn clip_title(p: &Path) -> String {
     let edited = stem.contains("_edit");
     let base = stem.split("_edit").next().unwrap_or(&stem);
     let parts: Vec<&str> = base.split('_').collect();
-    if parts.len() >= 3 {
-        if let (Ok(d), Ok(t)) = (
-            chrono::NaiveDate::parse_from_str(parts[1], "%Y-%m-%d"),
-            chrono::NaiveTime::parse_from_str(parts[2], "%H-%M-%S"),
-        ) {
-            let kind = if parts[0].eq_ignore_ascii_case("recording") { "Recording" } else { "Replay" };
-            let s = format!("{kind} · {} {}, {}", d.format("%b"), d.format("%-d"), t.format("%H:%M"));
-            return if edited { format!("{s} (edited)") } else { s };
-        }
+    if parts.len() == 3
+        && let (Ok(d), Ok(t)) =
+            (chrono::NaiveDate::parse_from_str(parts[1], "%Y-%m-%d"), chrono::NaiveTime::parse_from_str(parts[2], "%H-%M-%S"))
+    {
+        let kind = parts[0];
+        let s = format!("{kind} · {} {}, {}", d.format("%b"), d.format("%-d"), t.format("%H:%M"));
+        return if edited { format!("{s} (edited)") } else { s };
     }
     stem
 }

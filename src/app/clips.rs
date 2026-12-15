@@ -1,8 +1,8 @@
 //! The Clips tab: a grid of big thumbnails with search, sort, merge and delete.
 
+use super::record::clip_title;
 use super::*;
 use crate::theme::Kind;
-use super::record::clip_title;
 
 const TILE_MIN_W: f32 = 250.0;
 const GAP: f32 = 22.0;
@@ -57,7 +57,13 @@ impl ClipApp {
                 })
                 .response
                 .on_hover_text("More");
-                let del_label = if compact { String::new() } else if sel.is_empty() { "Delete".to_string() } else { format!("Delete {}", sel.len()) };
+                let del_label = if compact {
+                    String::new()
+                } else if sel.is_empty() {
+                    "Delete".to_string()
+                } else {
+                    format!("Delete {}", sel.len())
+                };
                 if theme::button(ui, Some(icon::TRASH), &del_label, Kind::Dark, !sel.is_empty())
                     .on_hover_text("Move the selected clips to the Recycle Bin")
                     .on_disabled_hover_text("Select clips first: click the circle on a clip, or Ctrl+click it.")
@@ -98,9 +104,16 @@ impl ClipApp {
                             ui.set_width(sw - 22.0);
                             ui.set_height(34.0);
                             ui.label(RichText::new(icon::SEARCH).color(theme::MUTED));
-                            ui.add(egui::TextEdit::singleline(&mut self.clip_search).hint_text("Search clips").frame(egui::Frame::NONE).desired_width(sw - 70.0));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.clip_search)
+                                    .hint_text("Search clips")
+                                    .frame(egui::Frame::NONE)
+                                    .desired_width(sw - 70.0),
+                            );
                             if !self.clip_search.is_empty()
-                                && ui.add(egui::Label::new(RichText::new(icon::X).color(theme::MUTED)).sense(egui::Sense::click())).clicked()
+                                && ui
+                                    .add(egui::Label::new(RichText::new(icon::X).color(theme::MUTED)).sense(egui::Sense::click()))
+                                    .clicked()
                             {
                                 self.clip_search.clear();
                             }
@@ -117,7 +130,8 @@ impl ClipApp {
             .filter(|&i| {
                 q.is_empty() || {
                     let c = &self.clips[i];
-                    clip_title(&c.path).to_lowercase().contains(&q) || c.path.file_name().unwrap_or_default().to_string_lossy().to_lowercase().contains(&q)
+                    clip_title(&c.path).to_lowercase().contains(&q)
+                        || c.path.file_name().unwrap_or_default().to_string_lossy().to_lowercase().contains(&q)
                 }
             })
             .collect();
@@ -206,10 +220,8 @@ impl ClipApp {
         if delete {
             self.pending_delete = Some(sel);
         }
-        if open_other {
-            if let Some(files) = rfd::FileDialog::new().add_filter("Video", &["mp4", "mkv", "mov", "webm", "ts"]).pick_files() {
-                self.open_in_editor(&files, false);
-            }
+        if open_other && let Some(files) = rfd::FileDialog::new().add_filter("Video", &["mp4", "mkv", "mov", "webm", "ts"]).pick_files() {
+            self.open_in_editor(&files, false);
         }
     }
 
@@ -230,7 +242,10 @@ impl ClipApp {
                 ui.label(RichText::new(format!("…and {} more", paths.len() - 8)).color(theme::MUTED));
             }
             ui.add_space(4.0);
-            ui.label(RichText::new(format!("{} will be moved to the Recycle Bin, so you can restore it from there.", fmt_size(total))).color(theme::MUTED));
+            ui.label(
+                RichText::new(format!("{} will be moved to the Recycle Bin, so you can restore it from there.", fmt_size(total)))
+                    .color(theme::MUTED),
+            );
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 if theme::button(ui, Some(icon::TRASH), "Move to Recycle Bin", Kind::Red, true).clicked() {
@@ -265,7 +280,10 @@ impl ClipApp {
                             self.last_saved = None;
                         }
                         let n = paths.len();
-                        self.msg(format!("Moved {n} clip{} ({}) to the Recycle Bin.", if n == 1 { "" } else { "s" }, fmt_size(total)), false);
+                        self.msg(
+                            format!("Moved {n} clip{} ({}) to the Recycle Bin.", if n == 1 { "" } else { "s" }, fmt_size(total)),
+                            false,
+                        );
                     }
                     Err(e) => self.msg(format!("Couldn't delete: {e}. Is the clip open in another program?"), true),
                 }
@@ -312,7 +330,14 @@ fn clip_tile(ui: &mut egui::Ui, thumbs: &crate::thumbs::Thumbs, c: &ClipEntry, w
         }
     }
     if let Some((_, d)) = &thumb {
-        theme::overlay_badge(ui, img.right_bottom() + egui::vec2(-8.0, -8.0), egui::Align2::RIGHT_BOTTOM, &fmt_duration(*d), theme::semibold(12.0), theme::TEXT);
+        theme::overlay_badge(
+            ui,
+            img.right_bottom() + egui::vec2(-8.0, -8.0),
+            egui::Align2::RIGHT_BOTTOM,
+            &fmt_duration(*d),
+            theme::semibold(12.0),
+            theme::TEXT,
+        );
     }
 
     // hover: dim + Edit / Play
@@ -322,9 +347,18 @@ fn clip_tile(ui: &mut egui::Ui, thumbs: &crate::thumbs::Thumbs, c: &ClipEntry, w
         let edit_r = egui::Rect::from_center_size(img.center() - egui::vec2(26.0, 0.0), egui::vec2(84.0, 38.0));
         let play_r = egui::Rect::from_center_size(img.center() + egui::vec2(44.0, 0.0), egui::vec2(38.0, 38.0));
         let er = ui.interact(edit_r, id.with("edit"), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-        let pr = ui.interact(play_r, id.with("play"), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Play in your video player");
+        let pr = ui
+            .interact(play_r, id.with("play"), egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Play in your video player");
         ui.painter().rect_filled(edit_r, 10.0, if er.hovered() { Color32::WHITE } else { theme::TEXT });
-        ui.painter().text(edit_r.center(), egui::Align2::CENTER_CENTER, format!("{}  Edit", icon::SCISSORS), theme::semibold(14.0), theme::BG);
+        ui.painter().text(
+            edit_r.center(),
+            egui::Align2::CENTER_CENTER,
+            format!("{}  Edit", icon::SCISSORS),
+            theme::semibold(14.0),
+            theme::BG,
+        );
         ui.painter().rect_filled(play_r, 10.0, if pr.hovered() { theme::BG } else { theme::scrim(0.85) });
         ui.painter().text(play_r.center(), egui::Align2::CENTER_CENTER, icon::PLAY, theme::icon_fill(16.0), theme::TEXT);
         on_button = er.hovered() || pr.hovered();
@@ -335,7 +369,10 @@ fn clip_tile(ui: &mut egui::Ui, thumbs: &crate::thumbs::Thumbs, c: &ClipEntry, w
     // selection circle (top-left) while hovering, selecting, or selected
     if hovered || selecting || c.selected {
         let cr = egui::Rect::from_center_size(img.left_top() + egui::vec2(20.0, 20.0), egui::vec2(24.0, 24.0));
-        let r = ui.interact(cr.expand(4.0), id.with("sel"), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(if c.selected { "Deselect" } else { "Select" });
+        let r = ui
+            .interact(cr.expand(4.0), id.with("sel"), egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(if c.selected { "Deselect" } else { "Select" });
         on_button |= r.hovered();
         if c.selected {
             ui.painter().circle_filled(cr.center(), 12.0, theme::RED);
@@ -347,7 +384,14 @@ fn clip_tile(ui: &mut egui::Ui, thumbs: &crate::thumbs::Thumbs, c: &ClipEntry, w
         a.toggle |= r.clicked();
     }
     if c.edited {
-        theme::overlay_badge(ui, img.right_top() + egui::vec2(-8.0, 8.0), egui::Align2::RIGHT_TOP, "EDITED", theme::semibold(11.0), theme::BLUE);
+        theme::overlay_badge(
+            ui,
+            img.right_top() + egui::vec2(-8.0, 8.0),
+            egui::Align2::RIGHT_TOP,
+            "EDITED",
+            theme::semibold(11.0),
+            theme::BLUE,
+        );
     }
     if c.selected {
         ui.painter().rect_stroke(img.expand(3.0), 15.0, egui::Stroke::new(2.0, theme::RED), egui::StrokeKind::Outside);

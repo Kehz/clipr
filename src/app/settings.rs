@@ -21,11 +21,18 @@ impl ClipApp {
                         ui.label("Save clips to");
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(c.output_dir.display().to_string()).monospace());
-                            if ui.button("Change…").clicked() {
-                                if let Some(d) = rfd::FileDialog::new().set_directory(&c.output_dir).pick_folder() {
+                            if ui.button("Change…").clicked()
+                                && let Some(d) = rfd::FileDialog::new().set_directory(&c.output_dir).pick_folder() {
                                     c.output_dir = d;
                                 }
-                            }
+                        });
+                        ui.end_row();
+                        ui.label("Clip names");
+                        ui.vertical(|ui| {
+                            ui.checkbox(&mut c.name_clips_after_game, "Name clips after the game")
+                                .on_hover_text("Uses the name of the game in front when you press the hotkey.");
+                            let example = if c.name_clips_after_game { "Marvel Rivals_2026-12-14_20-47-11.mp4" } else { "Replay_2026-12-14_20-47-11.mp4" };
+                            ui.label(RichText::new(format!("e.g. {example}")).size(12.0).color(theme::MUTED));
                         });
                         ui.end_row();
                         ui.label("Startup");
@@ -93,9 +100,37 @@ impl ClipApp {
                         match c.target {
                             CaptureTarget::Monitor => {
                                 ui.label("Monitor");
-                                let mut n = c.monitor_index + 1;
-                                ui.add(egui::DragValue::new(&mut n).range(1..=8).prefix("Monitor "));
-                                c.monitor_index = n - 1;
+                                ui.horizontal(|ui| {
+                                    if self.monitors.is_empty() {
+                                        let mut n = c.monitor_index + 1;
+                                        ui.add(egui::DragValue::new(&mut n).range(1..=8).prefix("Monitor "));
+                                        c.monitor_index = n - 1;
+                                    } else {
+                                        ui.add_enabled_ui(!c.auto_monitor, |ui| {
+                                        let label = |i: usize| match self.monitors.get(i) {
+                                            Some(m) => format!("Monitor {} · {}×{}{}", i + 1, m.width, m.height, if m.primary { " · main" } else { "" }),
+                                            None => format!("Monitor {} (not connected)", i + 1),
+                                        };
+                                        egui::ComboBox::from_id_salt("monitor").width(260.0).selected_text(label(c.monitor_index as usize)).show_ui(ui, |ui| {
+                                            for i in 0..self.monitors.len() {
+                                                ui.selectable_value(&mut c.monitor_index, i as _, label(i));
+                                            }
+                                        });
+                                        });
+                                    }
+                                    if ui.button(icon::REFRESH).on_hover_text("Look for monitors again").clicked() {
+                                        self.monitors = winutil::list_monitors();
+                                    }
+                                });
+                                ui.end_row();
+                                ui.label("");
+                                ui.vertical(|ui| {
+                                    ui.checkbox(&mut c.auto_monitor, "Follow my game")
+                                        .on_hover_text("Capture whichever monitor a fullscreen game is on. The monitor above is used when no game is running.");
+                                    if c.auto_monitor {
+                                        ui.label(RichText::new("When a game goes fullscreen on another monitor, the replay buffer restarts there.").size(12.0).color(theme::MUTED));
+                                    }
+                                });
                                 ui.end_row();
                             }
                             CaptureTarget::Window => {
@@ -236,11 +271,10 @@ impl ClipApp {
                             ui.label("FFmpeg folder");
                             ui.horizontal(|ui| {
                                 ui.add(egui::TextEdit::singleline(&mut c.ffmpeg_dir).hint_text("automatic").desired_width(300.0));
-                                if ui.button("Browse…").clicked() {
-                                    if let Some(d) = rfd::FileDialog::new().pick_folder() {
+                                if ui.button("Browse…").clicked()
+                                    && let Some(d) = rfd::FileDialog::new().pick_folder() {
                                         c.ffmpeg_dir = d.display().to_string();
                                     }
-                                }
                             });
                             ui.end_row();
                             ui.label("Video encoder");
@@ -294,7 +328,14 @@ impl ClipApp {
                         // Modifier keys arrive as their own key presses: keep waiting for the main key.
                         if matches!(
                             key,
-                            K::ShiftLeft | K::ShiftRight | K::ControlLeft | K::ControlRight | K::AltLeft | K::AltRight | K::SuperLeft | K::SuperRight
+                            K::ShiftLeft
+                                | K::ShiftRight
+                                | K::ControlLeft
+                                | K::ControlRight
+                                | K::AltLeft
+                                | K::AltRight
+                                | K::SuperLeft
+                                | K::SuperRight
                         ) {
                             continue;
                         }
@@ -366,13 +407,13 @@ fn hotkey_slot(c: &mut Config, i: usize) -> &mut String {
 }
 
 fn device_combo(ui: &mut egui::Ui, id: &str, value: &mut String, list: &[String], default: &str) {
-    egui::ComboBox::from_id_salt(id)
-        .width(300.0)
-        .selected_text(if value.is_empty() { default } else { value.as_str() })
-        .show_ui(ui, |ui| {
+    egui::ComboBox::from_id_salt(id).width(300.0).selected_text(if value.is_empty() { default } else { value.as_str() }).show_ui(
+        ui,
+        |ui| {
             ui.selectable_value(value, String::new(), default);
             for d in list {
                 ui.selectable_value(value, d.clone(), d);
             }
-        });
+        },
+    );
 }

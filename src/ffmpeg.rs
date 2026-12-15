@@ -102,9 +102,18 @@ impl Codec {
 
 /// Encoders in order of preference. Hardware first: they keep the game running smoothly.
 pub const ENCODERS: &[&str] = &[
-    "h264_nvenc", "h264_amf", "h264_qsv", "libx264",
-    "hevc_nvenc", "hevc_amf", "hevc_qsv", "libx265",
-    "av1_nvenc", "av1_amf", "av1_qsv", "libsvtav1",
+    "h264_nvenc",
+    "h264_amf",
+    "h264_qsv",
+    "libx264",
+    "hevc_nvenc",
+    "hevc_amf",
+    "hevc_qsv",
+    "libx265",
+    "av1_nvenc",
+    "av1_amf",
+    "av1_qsv",
+    "libsvtav1",
 ];
 
 pub fn codec_of(encoder: &str) -> Codec {

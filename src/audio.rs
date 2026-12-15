@@ -1,5 +1,8 @@
-//! Audio capture with cpal (WASAPI on Windows), streamed into FFmpeg over a local TCP socket.
+//! Audio capture with cpal (WASAPI on Windows), streamed into FFmpeg over a private named pipe
+//! (a local TCP socket on other systems).
 //!
+//! * The device callbacks hand frames to the feeder through lock-free ring buffers, so the
+//!   real-time audio thread never waits on a lock.
 //! * System audio: building an *input* stream on an *output* device makes WASAPI use loopback mode.
 //! * All sources are resampled to 48 kHz stereo and sent to FFmpeg as ONE interleaved stream
 //!   (system L/R, mic L/R, mix L/R). FFmpeg pauses its screen capture whenever an audio input
@@ -12,9 +15,8 @@ use anyhow::{Context, Result, anyhow};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::collections::VecDeque;
 use std::io::Write;
-use std::net::TcpStream;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -61,16 +63,28 @@ fn find_device(kind: Kind, name: &str) -> Result<cpal::Device> {
     .ok_or_else(|| anyhow!("no default {} device", if kind == Kind::System { "output" } else { "input" }))
 }
 
-/// Captured stereo frames from one device, plus when data last arrived.
-struct Captured {
-    q: VecDeque<[f32; 2]>,
-    last_push: Instant,
+static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+fn now_ms() -> u64 {
+    EPOCH.elapsed().as_millis() as u64
+}
+
+/// Receiving end of one device's frames (stereo), plus when data last arrived.
+struct Ring {
+    rx: rtrb::Consumer<[f32; 2]>,
+    last_push: Arc<AtomicU64>,
+}
+
+impl Ring {
+    fn stalled(&self) -> bool {
+        now_ms().saturating_sub(self.last_push.load(Ordering::Relaxed)) >= 50
+    }
 }
 
 pub struct AudioSource {
     pub kind: Kind,
     rate: u32,
-    buf: Arc<Mutex<Captured>>,
+    ring: Option<Ring>,
     stream: cpal::Stream,
 }
 
@@ -84,30 +98,26 @@ impl AudioSource {
         .with_context(|| format!("querying audio format of '{}'", device_name(&dev)))?;
         let config = sup.config();
         let (rate, channels) = (config.sample_rate, config.channels as usize);
-        let buf = Arc::new(Mutex::new(Captured { q: VecDeque::new(), last_push: Instant::now() }));
-        // Never hold more than ~5 s (drop the oldest rather than eat RAM if something stalls).
-        let cap = rate as usize * 5;
+        // Holds up to ~5 s; if nothing reads it (stalled feeder), new audio is dropped.
+        let (mut tx, rx) = rtrb::RingBuffer::<[f32; 2]>::new(rate as usize * 5);
+        let last_push = Arc::new(AtomicU64::new(now_ms()));
 
-        let b = buf.clone();
+        let last = last_push.clone();
         let mut frame: Vec<f32> = Vec::with_capacity(channels);
         let push = move |samples: &mut dyn Iterator<Item = f32>| {
-            let Ok(mut c) = b.lock() else { return };
             for s in samples {
                 frame.push(s);
                 if frame.len() == channels {
-                    c.q.push_back(to_stereo(&frame));
+                    let _ = tx.push(to_stereo(&frame));
                     frame.clear();
                 }
             }
-            while c.q.len() > cap {
-                c.q.pop_front();
-            }
-            c.last_push = Instant::now();
+            last.store(now_ms(), Ordering::Relaxed);
         };
         let stream = build_stream(&dev, config, sup.sample_format(), push)
             .with_context(|| format!("opening audio device '{}'", device_name(&dev)))?;
         stream.play().context("starting audio stream")?;
-        Ok(Self { kind, rate, buf, stream })
+        Ok(Self { kind, rate, ring: Some(Ring { rx, last_push }), stream })
     }
 }
 
@@ -158,7 +168,12 @@ struct Denoiser {
 impl Denoiser {
     fn new() -> Self {
         let n = nnnoiseless::DenoiseState::FRAME_SIZE;
-        Self { state: nnnoiseless::DenoiseState::new(), inq: Vec::with_capacity(n * 2), outq: std::iter::repeat_n(0.0, n).collect(), frame: vec![0.0; n] }
+        Self {
+            state: nnnoiseless::DenoiseState::new(),
+            inq: Vec::with_capacity(n * 2),
+            outq: std::iter::repeat_n(0.0, n).collect(),
+            frame: vec![0.0; n],
+        }
     }
 
     fn process(&mut self, frames: &mut [[f32; 2]]) {
@@ -178,29 +193,128 @@ impl Denoiser {
     }
 }
 
+/// Where FFmpeg reads the audio from. On Windows a named pipe that only this PC can open and
+/// only one client can connect to; elsewhere a localhost TCP port that FFmpeg listens on.
+pub struct Endpoint {
+    /// What to give FFmpeg's `-i`.
+    pub url: String,
+    #[cfg(windows)]
+    pipe: usize,
+    #[cfg(not(windows))]
+    port: u16,
+}
+
+impl Endpoint {
+    #[cfg(windows)]
+    pub fn new() -> Result<Self> {
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_OUTBOUND};
+        use windows_sys::Win32::System::Pipes::{CreateNamedPipeW, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT};
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let url = format!(r"\\.\pipe\clipr-audio-{}-{:x}", std::process::id(), nonce);
+        let wide: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+        let h = unsafe {
+            CreateNamedPipeW(
+                wide.as_ptr(),
+                PIPE_ACCESS_OUTBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_TYPE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                1,
+                1 << 20,
+                0,
+                0,
+                std::ptr::null(),
+            )
+        };
+        if h == INVALID_HANDLE_VALUE {
+            return Err(anyhow!("couldn't create the audio pipe: {}", std::io::Error::last_os_error()));
+        }
+        Ok(Self { url, pipe: h as usize })
+    }
+
+    #[cfg(not(windows))]
+    pub fn new() -> Result<Self> {
+        let l = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+        let port = l.local_addr()?.port();
+        Ok(Self { url: format!("tcp://127.0.0.1:{port}?listen=1"), port })
+    }
+
+    /// Wait for FFmpeg to open the audio input. `None` if stopped first or it never came.
+    #[cfg(windows)]
+    fn connect(self, stop: &AtomicBool) -> Option<Box<dyn Write + Send>> {
+        use std::os::windows::io::FromRawHandle;
+        use windows_sys::Win32::Foundation::{ERROR_PIPE_CONNECTED, GetLastError};
+        use windows_sys::Win32::System::Pipes::ConnectNamedPipe;
+        let h = self.pipe as windows_sys::Win32::Foundation::HANDLE;
+        // Owning the handle as a File closes it whatever happens next.
+        let file = unsafe { std::fs::File::from_raw_handle(h as _) };
+        let ok = unsafe { ConnectNamedPipe(h, std::ptr::null_mut()) } != 0 || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
+        if !ok || stop.load(Ordering::Relaxed) {
+            return None;
+        }
+        Some(Box::new(file))
+    }
+
+    #[cfg(not(windows))]
+    fn connect(self, stop: &AtomicBool) -> Option<Box<dyn Write + Send>> {
+        // FFmpeg opens its inputs one by one, so keep retrying for a while.
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if stop.load(Ordering::Relaxed) || Instant::now() > deadline {
+                return None;
+            }
+            match std::net::TcpStream::connect(("127.0.0.1", self.port)) {
+                Ok(s) => {
+                    let _ = s.set_nodelay(true);
+                    return Some(Box::new(s));
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(30)),
+            }
+        }
+    }
+}
+
+/// Wake a feeder that is still waiting for FFmpeg to connect (by connecting ourselves).
+#[cfg(windows)]
+fn unblock(url: &str) {
+    use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{CreateFileW, OPEN_EXISTING};
+    let wide: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+    let h = unsafe { CreateFileW(wide.as_ptr(), GENERIC_READ, 0, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut()) };
+    if h != INVALID_HANDLE_VALUE {
+        unsafe { CloseHandle(h) };
+    }
+}
+
+#[cfg(not(windows))]
+fn unblock(_url: &str) {}
+
 /// Owns the open devices and the thread that feeds FFmpeg.
 pub struct Feeder {
     sources: Vec<AudioSource>,
     /// Peak level per source since it was last read (f32 bits), for the UI's meters.
     pub levels: Arc<Vec<std::sync::atomic::AtomicU32>>,
     stop: Arc<AtomicBool>,
+    url: String,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Feeder {
-    /// Connect to FFmpeg's `tcp://127.0.0.1:port?listen=1` input and stream to it.
-    pub fn start(sources: Vec<AudioSource>, opts: Vec<SourceOpts>, port: u16) -> Self {
+    /// Stream the sources to FFmpeg through `endpoint` once FFmpeg opens it.
+    pub fn start(mut sources: Vec<AudioSource>, opts: Vec<SourceOpts>, endpoint: Endpoint) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
-        let srcs: Vec<(Arc<Mutex<Captured>>, f64, SourceOpts)> = sources
-            .iter()
-            .zip(opts)
-            .map(|(s, o)| (s.buf.clone(), s.rate as f64 / OUT_RATE as f64, o))
-            .collect();
+        let srcs: Vec<(Ring, f64, SourceOpts)> =
+            sources.iter_mut().zip(opts).filter_map(|(s, o)| s.ring.take().map(|r| (r, s.rate as f64 / OUT_RATE as f64, o))).collect();
         let st = stop.clone();
-        let levels: Arc<Vec<std::sync::atomic::AtomicU32>> = Arc::new((0..sources.len()).map(|_| std::sync::atomic::AtomicU32::new(0)).collect());
+        let levels: Arc<Vec<std::sync::atomic::AtomicU32>> =
+            Arc::new((0..srcs.len()).map(|_| std::sync::atomic::AtomicU32::new(0)).collect());
         let lv = levels.clone();
-        let thread = std::thread::spawn(move || feed(srcs, port, st, lv));
-        Self { sources, levels, stop, thread: Some(thread) }
+        let url = endpoint.url.clone();
+        let thread = std::thread::spawn(move || {
+            if let Some(out) = endpoint.connect(&st) {
+                feed(srcs, out, st, lv);
+            }
+        });
+        Self { sources, levels, stop, url, thread: Some(thread) }
     }
 
     pub fn stop(&mut self) {
@@ -209,6 +323,9 @@ impl Feeder {
             let _ = s.stream.pause();
         }
         if let Some(h) = self.thread.take() {
+            if !h.is_finished() {
+                unblock(&self.url); // in case it's still waiting for FFmpeg
+            }
             let _ = h.join();
         }
     }
@@ -222,32 +339,29 @@ impl Drop for Feeder {
 
 /// Per-source resampling state (linear interpolation into 48 kHz).
 struct Rs {
-    buf: Arc<Mutex<Captured>>,
+    ring: Ring,
     ratio: f64, // input frames per output frame
     pos: f64,   // fractional read position into the queue front
     gain: f32,
     denoise: Option<Denoiser>,
 }
 
-fn feed(srcs: Vec<(Arc<Mutex<Captured>>, f64, SourceOpts)>, port: u16, stop: Arc<AtomicBool>, levels: Arc<Vec<std::sync::atomic::AtomicU32>>) {
-    // FFmpeg opens its inputs one by one, so keep retrying for a while.
-    let deadline = Instant::now() + Duration::from_secs(15);
-    let mut sock = loop {
-        if stop.load(Ordering::Relaxed) || Instant::now() > deadline {
-            return;
-        }
-        match TcpStream::connect(("127.0.0.1", port)) {
-            Ok(s) => break s,
-            Err(_) => std::thread::sleep(Duration::from_millis(30)),
-        }
-    };
-    let _ = sock.set_nodelay(true);
+fn feed(
+    srcs: Vec<(Ring, f64, SourceOpts)>,
+    mut sock: Box<dyn Write + Send>,
+    stop: Arc<AtomicBool>,
+    levels: Arc<Vec<std::sync::atomic::AtomicU32>>,
+) {
     let mut rs: Vec<Rs> = srcs
         .into_iter()
-        .map(|(buf, ratio, o)| Rs { buf, ratio, pos: 0.0, gain: o.gain, denoise: o.denoise.then(Denoiser::new) })
+        .map(|(ring, ratio, o)| Rs { ring, ratio, pos: 0.0, gain: o.gain, denoise: o.denoise.then(Denoiser::new) })
         .collect();
-    for r in &rs {
-        r.buf.lock().unwrap().q.clear(); // start "now"
+    for r in rs.iter_mut() {
+        // start "now"
+        let n = r.ring.rx.slots();
+        if let Ok(c) = r.ring.rx.read_chunk(n) {
+            c.commit_all();
+        }
     }
     let n_src = rs.len();
     let out_ch = stream_channels(n_src) as usize;
@@ -271,10 +385,9 @@ fn feed(srcs: Vec<(Arc<Mutex<Captured>>, f64, SourceOpts)>, port: u16, stop: Arc
         let mut n = desired;
         let mut best = 0u64;
         for r in &rs {
-            let c = r.buf.lock().unwrap();
-            let can = ((c.q.len() as f64 - 1.0 - r.pos) / r.ratio).floor().max(0.0) as u64;
+            let can = ((r.ring.rx.slots() as f64 - 1.0 - r.pos) / r.ratio).floor().max(0.0) as u64;
             best = best.max(can);
-            if c.last_push.elapsed() < Duration::from_millis(50) {
+            if !r.ring.stalled() {
                 n = n.min(can);
             }
         }
@@ -291,30 +404,32 @@ fn feed(srcs: Vec<(Arc<Mutex<Captured>>, f64, SourceOpts)>, port: u16, stop: Arc
         let mut per_src: Vec<Vec<[f32; 2]>> = Vec::with_capacity(n_src);
         for r in rs.iter_mut() {
             out.clear();
-            let mut c = r.buf.lock().unwrap();
+            let avail = r.ring.rx.slots();
+            let Ok(chunk) = r.ring.rx.read_chunk(avail) else { continue };
+            let (s1, s2) = chunk.as_slices();
+            let get = |i: usize| if i < s1.len() { s1.get(i) } else { s2.get(i - s1.len()) };
             for j in 0..n {
                 let x = r.pos + j as f64 * r.ratio;
                 let i = x as usize;
                 let f = (x - i as f64) as f32;
-                match (c.q.get(i), c.q.get(i + 1)) {
+                match (get(i), get(i + 1)) {
                     (Some(a), Some(b)) => out.push([a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f]),
                     (Some(a), None) => out.push(*a),
                     _ => out.push([0.0, 0.0]), // device had nothing: silence
                 }
             }
             let adv = r.pos + n as f64 * r.ratio;
-            let consumed = (adv as usize).min(c.q.len());
-            c.q.drain(..consumed);
+            let mut consumed = (adv as usize).min(avail);
             r.pos = if consumed < adv as usize { 0.0 } else { adv - adv.floor() };
             // Device running ahead of the clock: drop the excess (keep ~10 ms).
             let keep = (rate as f64 * r.ratio * 0.010) as usize + 1;
             let excess_limit = (slack as f64 * r.ratio) as usize;
-            if c.q.len() > excess_limit + keep {
-                let d = c.q.len() - keep;
-                c.q.drain(..d);
+            let left = avail - consumed;
+            if left > excess_limit + keep {
+                consumed += left - keep;
                 r.pos = 0.0;
             }
-            drop(c);
+            chunk.commit(consumed);
             if let Some(d) = r.denoise.as_mut() {
                 d.process(&mut out);
             }
@@ -347,7 +462,7 @@ fn feed(srcs: Vec<(Arc<Mutex<Captured>>, f64, SourceOpts)>, port: u16, stop: Arc
             return; // FFmpeg closed
         }
     }
-    let _ = sock.shutdown(std::net::Shutdown::Both);
+    let _ = sock.flush();
 }
 
 fn build_stream<F>(dev: &cpal::Device, config: cpal::StreamConfig, fmt: cpal::SampleFormat, mut push: F) -> Result<cpal::Stream>
@@ -375,14 +490,15 @@ where
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::io::Read;
 
     /// Fake device: pushes a sine at `rate` in 10 ms bursts, like WASAPI does.
-    fn fake(rate: u32, freq: f32, stop: Arc<AtomicBool>, silent_after: Option<f64>) -> Arc<Mutex<Captured>> {
-        let buf = Arc::new(Mutex::new(Captured { q: VecDeque::new(), last_push: Instant::now() }));
-        let b = buf.clone();
+    pub(super) fn fake(rate: u32, freq: f32, stop: Arc<AtomicBool>, silent_after: Option<f64>) -> Ring {
+        let (mut tx, rx) = rtrb::RingBuffer::<[f32; 2]>::new(rate as usize * 5);
+        let last_push = Arc::new(AtomicU64::new(now_ms()));
+        let last = last_push.clone();
         std::thread::spawn(move || {
             let t0 = Instant::now();
             let mut n: u64 = 0;
@@ -393,16 +509,15 @@ mod tests {
                     continue; // like loopback when nothing plays
                 }
                 let want = (el * rate as f64) as u64;
-                let mut c = b.lock().unwrap();
                 while n < want {
                     let v = 0.3 * (2.0 * std::f32::consts::PI * freq * n as f32 / rate as f32).sin();
-                    c.q.push_back([v, v]);
+                    let _ = tx.push([v, v]);
                     n += 1;
                 }
-                c.last_push = Instant::now();
+                last.store(now_ms(), Ordering::Relaxed);
             }
         });
-        buf
+        Ring { rx, last_push }
     }
 
     #[test]
@@ -413,15 +528,18 @@ mod tests {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
         let st = stop.clone();
-        let h = std::thread::spawn(move || feed(
-            vec![
-                (sys, 1.0, SourceOpts { gain: 1.0, denoise: false }),
-                (mic, 44_100.0 / 48_000.0, SourceOpts { gain: 1.0, denoise: false }),
-            ],
-            port,
-            st,
-            Arc::new(vec![std::sync::atomic::AtomicU32::new(0), std::sync::atomic::AtomicU32::new(0)]),
-        ));
+        let sock: Box<dyn Write + Send> = Box::new(std::net::TcpStream::connect(("127.0.0.1", port)).unwrap());
+        let h = std::thread::spawn(move || {
+            feed(
+                vec![
+                    (sys, 1.0, SourceOpts { gain: 1.0, denoise: false }),
+                    (mic, 44_100.0 / 48_000.0, SourceOpts { gain: 1.0, denoise: false }),
+                ],
+                sock,
+                st,
+                Arc::new(vec![std::sync::atomic::AtomicU32::new(0), std::sync::atomic::AtomicU32::new(0)]),
+            )
+        });
         let (mut s, _) = l.accept().unwrap();
         let t0 = Instant::now();
         let mut data = Vec::new();
@@ -452,19 +570,83 @@ mod tests {
         while i < frames - 4800 {
             if mic[i] == 0.0 {
                 let st = i;
-                while i < frames && mic[i] == 0.0 { i += 1; }
-                if i - st > 2 { runs.push((st as f64 / 48000.0, i - st)); }
+                while i < frames && mic[i] == 0.0 {
+                    i += 1;
+                }
+                if i - st > 2 {
+                    runs.push((st as f64 / 48000.0, i - st));
+                }
             }
             i += 1;
         }
         println!("zero runs (t, len): {:?}", runs);
-        let jl: Vec<f64> = mic[skip..frames - 4800].windows(2).enumerate().filter(|(_, w)| (w[1] - w[0]).abs() > 0.1).map(|(k, _)| (k + skip) as f64 / 48000.0).collect();
+        let jl: Vec<f64> = mic[skip..frames - 4800]
+            .windows(2)
+            .enumerate()
+            .filter(|(_, w)| (w[1] - w[0]).abs() > 0.1)
+            .map(|(k, _)| (k + skip) as f64 / 48000.0)
+            .collect();
         println!("jumps at {:?}", jl);
         // system channel silent after ~1 s, mix = sys + mic
         let mix_err = (skip..frames).map(|i| (f[i * 6 + 4] - (f[i * 6] + f[i * 6 + 2]).clamp(-1.0, 1.0)).abs()).fold(0.0, f32::max);
         println!("mix error {mix_err}");
         assert!(mix_err < 1e-6);
         assert!(jumps < 20, "mic audio has {jumps} glitches");
+    }
+}
+
+#[cfg(all(test, windows))]
+mod pipe_tests {
+    use super::*;
+
+    /// FFmpeg reads the mixed audio through the named pipe (the real recording path).
+    #[test]
+    #[ignore = "needs ffmpeg on PATH"]
+    fn pipe_into_ffmpeg() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let ep = Endpoint::new().unwrap();
+        let url = ep.url.clone();
+        let out = std::env::temp_dir().join("clipr_pipe_test.wav");
+        let mut child = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "f32le", "-ar", "48000", "-ac", "6", "-i", &url, "-t", "2"])
+            .arg(&out)
+            .spawn()
+            .expect("ffmpeg on PATH");
+        let srcs = vec![
+            (super::tests::fake(48_000, 440.0, stop.clone(), None), 1.0, SourceOpts { gain: 1.0, denoise: false }),
+            (super::tests::fake(44_100, 880.0, stop.clone(), None), 44_100.0 / 48_000.0, SourceOpts { gain: 1.0, denoise: false }),
+        ];
+        let st = stop.clone();
+        let h = std::thread::spawn(move || {
+            let w = ep.connect(&st).expect("ffmpeg connected to the pipe");
+            feed(srcs, w, st, Arc::new(vec![std::sync::atomic::AtomicU32::new(0), std::sync::atomic::AtomicU32::new(0)]));
+        });
+        let status = child.wait().unwrap();
+        stop.store(true, Ordering::Relaxed);
+        h.join().unwrap();
+        assert!(status.success(), "ffmpeg failed");
+        let size = std::fs::metadata(&out).unwrap().len();
+        println!("wav from pipe: {size} bytes");
+        assert!(size > 1_000_000, "expected ~2 s of 6-channel audio, got {size} bytes");
+    }
+
+    /// Stopping before FFmpeg connects must not hang.
+    #[test]
+    fn pipe_wait_can_be_cancelled() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let ep = Endpoint::new().unwrap();
+        let url = ep.url.clone();
+        let st = stop.clone();
+        let h = std::thread::spawn(move || ep.connect(&st).is_none());
+        std::thread::sleep(Duration::from_millis(200));
+        stop.store(true, Ordering::Relaxed);
+        unblock(&url);
+        let t0 = Instant::now();
+        while !h.is_finished() && t0.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(h.is_finished(), "connect() still waiting after stop");
+        assert!(h.join().unwrap(), "connect() should give up when stopped");
     }
 }
 

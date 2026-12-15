@@ -6,6 +6,7 @@ mod audio;
 mod config;
 mod editor;
 mod ffmpeg;
+mod logfile;
 mod preview_audio;
 mod preview_video;
 mod recorder;
@@ -20,6 +21,8 @@ fn main() -> eframe::Result {
     if !winutil::claim_single_instance() {
         return Ok(());
     }
+    logfile::install_panic_hook();
+    logfile::write(&format!("Clipr {} starting", updater::current_version()), false);
     // `--tray` = started at Windows sign-in: run in the background with no window.
     let start_hidden = std::env::args().any(|a| a == "--tray");
     let options = eframe::NativeOptions {

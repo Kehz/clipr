@@ -23,10 +23,7 @@ pub fn is_release_build() -> bool {
 /// Installed with the setup program (its uninstaller sits next to the exe), so an update can
 /// be installed in place. The portable zip can only point you to the download page.
 pub fn is_installed() -> bool {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("unins000.exe").exists()))
-        .unwrap_or(false)
+    std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("unins000.exe").exists())).unwrap_or(false)
 }
 
 #[derive(Clone, Debug)]
@@ -55,12 +52,7 @@ pub fn is_newer(candidate: &str, current: &str) -> bool {
 fn agent(timeout: Option<Duration>) -> ureq::Agent {
     use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
     ureq::Agent::config_builder()
-        .tls_config(
-            TlsConfig::builder()
-                .provider(TlsProvider::NativeTls)
-                .root_certs(RootCerts::PlatformVerifier)
-                .build(),
-        )
+        .tls_config(TlsConfig::builder().provider(TlsProvider::NativeTls).root_certs(RootCerts::PlatformVerifier).build())
         .timeout_global(timeout)
         .user_agent(format!("Clipr/{}", current_version()))
         .build()
@@ -89,11 +81,8 @@ struct GhRelease {
 /// The newest published release, if it's newer than this copy of Clipr.
 pub fn check() -> Result<Option<Release>, String> {
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
-    let mut resp = agent(Some(Duration::from_secs(20)))
-        .get(&url)
-        .header("Accept", "application/vnd.github+json")
-        .call()
-        .map_err(|e| match e {
+    let mut resp =
+        agent(Some(Duration::from_secs(20))).get(&url).header("Accept", "application/vnd.github+json").call().map_err(|e| match e {
             ureq::Error::StatusCode(404) => "No public release found (is the GitHub repository private?)".to_string(),
             e => format!("Couldn't reach GitHub: {e}"),
         })?;
@@ -101,17 +90,8 @@ pub fn check() -> Result<Option<Release>, String> {
     if r.draft || r.prerelease || !is_newer(&r.tag_name, current_version()) {
         return Ok(None);
     }
-    let setup = r
-        .assets
-        .iter()
-        .find(|a| a.name.to_lowercase().ends_with("-setup.exe"))
-        .map(|a| (a.browser_download_url.clone(), a.size));
-    Ok(Some(Release {
-        version: r.tag_name.trim_start_matches(['v', 'V']).to_string(),
-        tag: r.tag_name,
-        page: r.html_url,
-        setup,
-    }))
+    let setup = r.assets.iter().find(|a| a.name.to_lowercase().ends_with("-setup.exe")).map(|a| (a.browser_download_url.clone(), a.size));
+    Ok(Some(Release { version: r.tag_name.trim_start_matches(['v', 'V']).to_string(), tag: r.tag_name, page: r.html_url, setup }))
 }
 
 /// Download the setup program to %TEMP%, reporting bytes received in `done`.

@@ -83,16 +83,8 @@ mod imp {
             let record = MenuItem::new("Start recording", true, None);
             let quit = MenuItem::new("Quit Clipr", true, None);
             let menu = Menu::new();
-            menu.append_items(&[
-                &open,
-                &PredefinedMenuItem::separator(),
-                &save,
-                &replay,
-                &record,
-                &PredefinedMenuItem::separator(),
-                &quit,
-            ])
-            .ok()?;
+            menu.append_items(&[&open, &PredefinedMenuItem::separator(), &save, &replay, &record, &PredefinedMenuItem::separator(), &quit])
+                .ok()?;
 
             let ids = [
                 (open.id().clone(), TrayCmd::Show),

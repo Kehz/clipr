@@ -48,6 +48,8 @@ struct Chunk {
 
 struct ManualRec {
     path: PathBuf,
+    /// Starts the final file name ("Recording" if None).
+    name: Option<String>,
     file: std::io::BufWriter<std::fs::File>,
 }
 
@@ -110,9 +112,9 @@ impl Recorder {
         if cfg.record_mic {
             audio.push(AudioSource::open(Kind::Mic, &cfg.mic_device).context("microphone")?);
         }
-        // All audio goes to FFmpeg as one stream on one port (see audio.rs for why).
-        let port = free_port()?;
-        let specs: Vec<AudioSpec> = audio.iter().map(|a| AudioSpec { port, kind: a.kind }).collect();
+        // All audio goes to FFmpeg as one stream through one pipe (see audio.rs for why).
+        let endpoint = audio::Endpoint::new()?;
+        let specs: Vec<AudioSpec> = audio.iter().map(|a| AudioSpec { url: endpoint.url.clone(), kind: a.kind }).collect();
 
         let source = pick_video_source(&tools, &cfg)?;
         let _ = events.send(Event::Info(format!("Video capture: {}", source.describe())));
@@ -153,7 +155,7 @@ impl Recorder {
             })
             .collect();
         let audio_kinds: Vec<Kind> = audio.iter().map(|a| a.kind).collect();
-        let feeder = (!audio.is_empty()).then(|| Feeder::start(audio, opts, port));
+        let feeder = (!audio.is_empty()).then(|| Feeder::start(audio, opts, endpoint));
 
         let inner = Arc::new(Inner {
             tools,
@@ -214,11 +216,7 @@ impl Recorder {
     pub fn audio_levels(&self) -> Vec<(bool, f32)> {
         let a = self.inner.audio.lock().unwrap();
         let Some(f) = a.as_ref() else { return Vec::new() };
-        f.levels
-            .iter()
-            .zip(&self.inner.audio_kinds)
-            .map(|(l, k)| (*k == Kind::Mic, f32::from_bits(l.swap(0, Ordering::Relaxed))))
-            .collect()
+        f.levels.iter().zip(&self.inner.audio_kinds).map(|(l, k)| (*k == Kind::Mic, f32::from_bits(l.swap(0, Ordering::Relaxed)))).collect()
     }
 
     pub fn is_manual(&self) -> bool {
@@ -258,8 +256,9 @@ impl Recorder {
         });
     }
 
-    /// Save the last `replay_seconds` as an .mp4 (runs in the background).
-    pub fn save_replay(&self) {
+    /// Save the last `replay_seconds` as an .mp4 (runs in the background). `name` (e.g. the
+    /// game) starts the file name instead of "Replay".
+    pub fn save_replay(&self, name: Option<String>) {
         let inner = self.inner.clone();
         std::thread::spawn(move || {
             // Let the encoder catch up so the clip includes the moment the hotkey was pressed.
@@ -278,14 +277,14 @@ impl Recorder {
                 if bytes.len() < TS * 50 {
                     return Err(anyhow!("buffer is empty, nothing recorded yet"));
                 }
-                remux(&inner, Input::Bytes(bytes), "Replay")
+                remux(&inner, Input::Bytes(bytes), name.as_deref().unwrap_or("Replay"))
             })();
             report(&inner, r);
         });
     }
 
     /// Start writing the stream to a file (from the current keyframe chunk on).
-    pub fn begin_manual(&self) {
+    pub fn begin_manual(&self, name: Option<String>) {
         let r = (|| -> Result<()> {
             let dir = self.inner.cfg.temp_dir();
             std::fs::create_dir_all(&dir)?;
@@ -296,7 +295,7 @@ impl Recorder {
             if let Some(c) = b.chunks.back() {
                 file.write_all(&c.bytes)?;
             }
-            b.manual = Some(ManualRec { path, file });
+            b.manual = Some(ManualRec { path, file, name });
             Ok(())
         })();
         let _ = self.inner.events.send(match r {
@@ -404,11 +403,11 @@ fn read_stream(inner: &Inner, mut out: impl Read) {
         if let Some(c) = b.chunks.back_mut() {
             c.bytes.extend_from_slice(&pending[start..whole]);
         }
-        if let Some(m) = b.manual.as_mut() {
-            if let Err(e) = m.file.write_all(&pending[..whole]) {
-                let _ = inner.events.send(Event::Error(format!("Recording write failed: {e}")));
-                b.manual = None;
-            }
+        if let Some(m) = b.manual.as_mut()
+            && let Err(e) = m.file.write_all(&pending[..whole])
+        {
+            let _ = inner.events.send(Event::Error(format!("Recording write failed: {e}")));
+            b.manual = None;
         }
         drop(b);
         pending.drain(..whole);
@@ -425,7 +424,7 @@ fn report(inner: &Inner, r: Result<PathBuf>) {
 fn finish_manual(inner: &Inner, mut m: ManualRec) -> Result<PathBuf> {
     m.file.flush()?;
     drop(m.file);
-    let r = remux(inner, Input::File(m.path.clone()), "Recording");
+    let r = remux(inner, Input::File(m.path.clone()), m.name.as_deref().unwrap_or("Recording"));
     let _ = std::fs::remove_file(&m.path);
     r
 }
@@ -471,11 +470,6 @@ fn remux(inner: &Inner, input: Input, prefix: &str) -> Result<PathBuf> {
     Ok(out)
 }
 
-fn free_port() -> Result<u16> {
-    let l = std::net::TcpListener::bind(("127.0.0.1", 0))?;
-    Ok(l.local_addr()?.port())
-}
-
 /// Which FFmpeg screen-capture source to use.
 #[derive(Clone, Debug)]
 pub enum VideoSource {
@@ -493,7 +487,9 @@ impl VideoSource {
         match self {
             VideoSource::Wgc { monitor: Some(m), .. } => format!("Windows Graphics Capture, monitor {}", m + 1),
             VideoSource::Wgc { .. } => "Windows Graphics Capture, window".into(),
-            VideoSource::Dda { monitor } => format!("Desktop Duplication, monitor {} (update FFmpeg to 8.1+ for smoother capture)", monitor + 1),
+            VideoSource::Dda { monitor } => {
+                format!("Desktop Duplication, monitor {} (update FFmpeg to 8.1+ for smoother capture)", monitor + 1)
+            }
             VideoSource::Gdi { .. } => "GDI window capture (update FFmpeg to 8.1+ for games/video)".into(),
         }
     }
@@ -549,9 +545,9 @@ pub fn title_args(titles: &[String]) -> Vec<String> {
     v
 }
 
-/// One audio source; all sources share one FFmpeg input (`port`).
+/// One audio source; all sources share one FFmpeg input (`url`).
 pub struct AudioSpec {
-    pub port: u16,
+    pub url: String,
     pub kind: Kind,
 }
 
@@ -591,18 +587,14 @@ pub fn build_capture_args(cfg: &Config, encoder: &str, audio: &[AudioSpec], sour
         }
     }
     if let Some(first) = audio.first() {
-        let url = format!("tcp://127.0.0.1:{}?listen=1", first.port);
         let ch = audio::stream_channels(audio.len()).to_string();
-        push(&["-f", "f32le", "-ar", &audio::OUT_RATE.to_string(), "-ac", &ch, "-i", &url]);
+        push(&["-f", "f32le", "-ar", &audio::OUT_RATE.to_string(), "-ac", &ch, "-i", &first.url]);
     }
 
     // ---- filter graph
     let mut graph: Vec<String> = Vec::new();
-    let scale = if cfg.output_height > 0 {
-        format!("scale=-2:{}", cfg.output_height)
-    } else {
-        "scale=trunc(iw/2)*2:trunc(ih/2)*2".to_string()
-    };
+    let scale =
+        if cfg.output_height > 0 { format!("scale=-2:{}", cfg.output_height) } else { "scale=trunc(iw/2)*2:trunc(ih/2)*2".to_string() };
     // Windows Graphics Capture only delivers a frame when the content changes; `fps` turns that
     // into a steady frame rate (duplicating when idle) so the segments stay evenly timed.
     let steady = if matches!(source, VideoSource::Wgc { .. }) { format!("fps={fps},") } else { String::new() };
@@ -664,6 +656,7 @@ pub fn build_capture_args(cfg: &Config, encoder: &str, audio: &[AudioSpec], sour
 }
 
 #[cfg(test)]
+#[allow(clippy::field_reassign_with_default)]
 mod tests {
     use super::*;
     #[test]
@@ -675,8 +668,8 @@ mod tests {
         c.fps = 30;
         c.record_mic = true;
         let a = vec![
-            AudioSpec { port: 50211, kind: Kind::System },
-            AudioSpec { port: 50211, kind: Kind::Mic },
+            AudioSpec { url: "tcp://127.0.0.1:50211?listen=1".into(), kind: Kind::System },
+            AudioSpec { url: "tcp://127.0.0.1:50211?listen=1".into(), kind: Kind::Mic },
         ];
         let args = build_capture_args(&c, "libx264", &a, &VideoSource::Gdi { title: "TESTWIN".into() });
         std::fs::write("/tmp/t/capture_args.json", serde_json::to_string(&args).unwrap()).unwrap();
@@ -691,6 +684,7 @@ mod tests {
 }
 
 #[cfg(test)]
+#[allow(clippy::field_reassign_with_default)]
 mod ram_tests {
     use super::*;
 
@@ -705,31 +699,80 @@ mod ram_tests {
         std::fs::create_dir_all(&cfg.output_dir).unwrap();
         // a live source at real-time speed, shaped like Clipr's capture output
         let mut child = std::process::Command::new(&tools.ffmpeg)
-            .args(["-hide_banner", "-loglevel", "error", "-re", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=60",
-                   "-re", "-f", "lavfi", "-i", "sine=440", "-t", "9",
-                   "-map", "0:v", "-map", "1:a", "-map", "1:a", "-map", "1:a",
-                   "-c:v", "libx264", "-preset", "ultrafast", "-g", "60", "-force_key_frames", "expr:gte(t,n_forced*1)",
-                   "-c:a", "aac", "-f", "mpegts", "-muxdelay", "0", "-muxpreload", "0", "pipe:1"])
-            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-re",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x240:rate=60",
+                "-re",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=440",
+                "-t",
+                "9",
+                "-map",
+                "0:v",
+                "-map",
+                "1:a",
+                "-map",
+                "1:a",
+                "-map",
+                "1:a",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-g",
+                "60",
+                "-force_key_frames",
+                "expr:gte(t,n_forced*1)",
+                "-c:a",
+                "aac",
+                "-f",
+                "mpegts",
+                "-muxdelay",
+                "0",
+                "-muxpreload",
+                "0",
+                "pipe:1",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
         let stdout = child.stdout.take().unwrap();
         let (tx, rx) = crossbeam_channel::unbounded();
         let inner = Arc::new(Inner {
-            tools: tools.clone(), cfg, encoder: "libx264".into(), events: tx,
-            child: Mutex::new(child), stdin: Mutex::new(None), audio: Mutex::new(None),
+            tools: tools.clone(),
+            cfg,
+            encoder: "libx264".into(),
+            events: tx,
+            child: Mutex::new(child),
+            stdin: Mutex::new(None),
+            audio: Mutex::new(None),
             audio_kinds: Vec::new(),
-            stderr_tail: Arc::new(Mutex::new(vec![])), buf: Mutex::new(Buffer::default()),
-            reader: Mutex::new(None), bytes_in: AtomicU64::new(0),
+            stderr_tail: Arc::new(Mutex::new(vec![])),
+            buf: Mutex::new(Buffer::default()),
+            reader: Mutex::new(None),
+            bytes_in: AtomicU64::new(0),
             track_titles: vec!["Mixed".into(), "System".into(), "Microphone".into()],
-            stopping: AtomicBool::new(false), exited: AtomicBool::new(false),
+            stopping: AtomicBool::new(false),
+            exited: AtomicBool::new(false),
         });
         let i2 = inner.clone();
         let reader = std::thread::spawn(move || read_stream(&i2, stdout));
         let rec = Recorder { inner: inner.clone() };
         std::thread::sleep(Duration::from_secs(2));
-        rec.begin_manual();
+        rec.begin_manual(None);
         assert!(rec.is_manual());
         std::thread::sleep(Duration::from_secs(4)); // t = 6 s
-        rec.save_replay();
+        rec.save_replay(Some("Test Game".into()));
         rec.end_manual();
         let mut saved = vec![];
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -751,11 +794,30 @@ mod ram_tests {
         for p in saved {
             let info = crate::ffmpeg::probe(&tools, &p).unwrap();
             let o = std::process::Command::new(&tools.ffprobe)
-                .args(["-v", "error", "-select_streams", "v", "-show_entries", "frame=key_frame", "-read_intervals", "%+#1", "-of", "csv=p=0"])
-                .arg(&p).output().unwrap();
-            println!("{}  duration {:.2}s  {}x{}  tracks {:?}  first frame keyframe: {}",
-                p.file_name().unwrap().to_string_lossy(), info.duration, info.width, info.height, info.audio_tracks,
-                String::from_utf8_lossy(&o.stdout).trim());
+                .args([
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "v",
+                    "-show_entries",
+                    "frame=key_frame",
+                    "-read_intervals",
+                    "%+#1",
+                    "-of",
+                    "csv=p=0",
+                ])
+                .arg(&p)
+                .output()
+                .unwrap();
+            println!(
+                "{}  duration {:.2}s  {}x{}  tracks {:?}  first frame keyframe: {}",
+                p.file_name().unwrap().to_string_lossy(),
+                info.duration,
+                info.width,
+                info.height,
+                info.audio_tracks,
+                String::from_utf8_lossy(&o.stdout).trim()
+            );
         }
     }
 }

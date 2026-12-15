@@ -1,0 +1,54 @@
+//! A plain-text log on disk (%LOCALAPPDATA%\clipr\logs\clipr.log), so problems can be looked
+//! at after the fact. Kept small: when it passes 2 MB it becomes clipr.old.log.
+
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+static FILE: Mutex<Option<std::fs::File>> = Mutex::new(None);
+const MAX: u64 = 2 * 1024 * 1024;
+
+pub fn dir() -> PathBuf {
+    dirs::data_local_dir().unwrap_or_else(std::env::temp_dir).join("clipr").join("logs")
+}
+
+pub fn path() -> PathBuf {
+    dir().join("clipr.log")
+}
+
+fn open() -> Option<std::fs::File> {
+    let p = path();
+    let _ = std::fs::create_dir_all(dir());
+    if std::fs::metadata(&p).map(|m| m.len() > MAX).unwrap_or(false) {
+        let _ = std::fs::rename(&p, dir().join("clipr.old.log"));
+    }
+    std::fs::OpenOptions::new().create(true).append(true).open(p).ok()
+}
+
+/// Append one line (with time and level).
+pub fn write(line: &str, error: bool) {
+    let Ok(mut f) = FILE.lock() else { return };
+    if f.is_none() {
+        *f = open();
+    }
+    if let Some(file) = f.as_mut() {
+        let level = if error { "ERROR" } else { "info " };
+        let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+        for (i, l) in line.lines().enumerate() {
+            let _ = writeln!(file, "{now} {level} {}{l}", if i > 0 { "    " } else { "" });
+        }
+        let _ = file.flush();
+        if file.metadata().map(|m| m.len() > MAX).unwrap_or(false) {
+            *f = None; // rotate on the next write
+        }
+    }
+}
+
+/// Write crashes to the log too (the release build has no console to print them to).
+pub fn install_panic_hook() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        write(&format!("crash: {info}\n{}", std::backtrace::Backtrace::force_capture()), true);
+        default(info);
+    }));
+}

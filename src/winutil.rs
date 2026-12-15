@@ -5,8 +5,7 @@
 pub fn list_windows() -> Vec<String> {
     use windows_sys::Win32::Foundation::{HWND, LPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GWL_EXSTYLE, GetWindowLongW, GetWindowTextLengthW, GetWindowTextW, IsWindowVisible,
-        WS_EX_TOOLWINDOW,
+        EnumWindows, GWL_EXSTYLE, GetWindowLongW, GetWindowTextLengthW, GetWindowTextW, IsWindowVisible, WS_EX_TOOLWINDOW,
     };
 
     unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> i32 {
@@ -49,9 +48,7 @@ pub fn list_windows() -> Vec<String> {
 pub fn beep() {
     #[cfg(windows)]
     unsafe {
-        windows_sys::Win32::System::Diagnostics::Debug::MessageBeep(
-            windows_sys::Win32::UI::WindowsAndMessaging::MB_OK,
-        );
+        windows_sys::Win32::System::Diagnostics::Debug::MessageBeep(windows_sys::Win32::UI::WindowsAndMessaging::MB_OK);
     }
 }
 
@@ -142,11 +139,13 @@ static SHOW_EVENT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
 pub fn on_second_instance(f: impl Fn() + Send + 'static) {
     use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
     let Some(&h) = SHOW_EVENT.get() else { return };
-    std::thread::spawn(move || loop {
-        if unsafe { WaitForSingleObject(h as _, INFINITE) } != 0 {
-            return;
+    std::thread::spawn(move || {
+        loop {
+            if unsafe { WaitForSingleObject(h as _, INFINITE) } != 0 {
+                return;
+            }
+            f();
         }
-        f();
     });
 }
 
@@ -209,14 +208,7 @@ pub fn set_autostart(on: bool) -> Result<(), String> {
     let r = unsafe {
         if on {
             let cmd = wide(&autostart_command().ok_or("can't find Clipr's exe")?);
-            RegSetKeyValueW(
-                HKEY_CURRENT_USER,
-                key.as_ptr(),
-                val.as_ptr(),
-                REG_SZ,
-                cmd.as_ptr() as *const _,
-                (cmd.len() * 2) as u32,
-            )
+            RegSetKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), val.as_ptr(), REG_SZ, cmd.as_ptr() as *const _, (cmd.len() * 2) as u32)
         } else {
             match RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), val.as_ptr()) {
                 2 => 0, // ERROR_FILE_NOT_FOUND: already off
@@ -234,4 +226,159 @@ pub fn autostart_registered() -> Option<String> {
 #[cfg(not(windows))]
 pub fn set_autostart(_on: bool) -> Result<(), String> {
     Err("Only available on Windows.".into())
+}
+
+// ------------------------------------------------------------ monitors
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Monitor {
+    pub width: i32,
+    pub height: i32,
+    pub primary: bool,
+}
+
+/// Connected monitors in Windows' enumeration order (the order FFmpeg's capture index uses).
+#[cfg(windows)]
+pub fn list_monitors() -> Vec<Monitor> {
+    use windows_sys::Win32::Foundation::{LPARAM, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
+
+    unsafe extern "system" fn cb(m: HMONITOR, _: HDC, _: *mut RECT, lparam: LPARAM) -> windows_sys::core::BOOL {
+        unsafe {
+            let out = &mut *(lparam as *mut Vec<Monitor>);
+            let mut mi: MONITORINFO = std::mem::zeroed();
+            mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(m, &mut mi) != 0 {
+                let r = mi.rcMonitor;
+                out.push(Monitor { width: r.right - r.left, height: r.bottom - r.top, primary: mi.dwFlags & 1 != 0 });
+            }
+            1
+        }
+    }
+
+    let mut out: Vec<Monitor> = Vec::new();
+    unsafe {
+        EnumDisplayMonitors(std::ptr::null_mut(), std::ptr::null(), Some(cb), &mut out as *mut _ as LPARAM);
+    }
+    out
+}
+
+#[cfg(not(windows))]
+pub fn list_monitors() -> Vec<Monitor> {
+    Vec::new()
+}
+
+// ------------------------------------------------------------ the game in front
+
+/// The app in the foreground (normally the game you're playing when you press a hotkey).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ForegroundApp {
+    /// Window title, or the exe name if the title is empty.
+    pub name: String,
+    /// Index of its monitor in `list_monitors()` order.
+    pub monitor: Option<usize>,
+    /// Covers its whole monitor (fullscreen or borderless), like a game does.
+    pub fullscreen: bool,
+}
+
+#[cfg(windows)]
+fn monitor_handles() -> Vec<usize> {
+    use windows_sys::Win32::Foundation::{LPARAM, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR};
+    unsafe extern "system" fn cb(m: HMONITOR, _: HDC, _: *mut RECT, lparam: LPARAM) -> windows_sys::core::BOOL {
+        unsafe { (*(lparam as *mut Vec<usize>)).push(m as usize) };
+        1
+    }
+    let mut out: Vec<usize> = Vec::new();
+    unsafe { EnumDisplayMonitors(std::ptr::null_mut(), std::ptr::null(), Some(cb), &mut out as *mut _ as LPARAM) };
+    out
+}
+
+/// What's in the foreground, unless it's Clipr itself or the desktop / taskbar.
+#[cfg(windows)]
+pub fn foreground_app() -> Option<ForegroundApp> {
+    use windows_sys::Win32::Foundation::{CloseHandle, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
+    };
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == GetCurrentProcessId() {
+            return None;
+        }
+        let mut cls = [0u16; 64];
+        let n = GetClassNameW(hwnd, cls.as_mut_ptr(), cls.len() as i32);
+        let class = String::from_utf16_lossy(&cls[..n.max(0) as usize]);
+        if matches!(class.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Windows.UI.Core.CoreWindow") {
+            return None;
+        }
+        // exe name
+        let mut exe = String::new();
+        let ph = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if !ph.is_null() {
+            let mut buf = [0u16; 512];
+            let mut len = buf.len() as u32;
+            if QueryFullProcessImageNameW(ph, 0, buf.as_mut_ptr(), &mut len) != 0 {
+                let path = String::from_utf16_lossy(&buf[..len as usize]);
+                exe = std::path::Path::new(&path).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+            }
+            CloseHandle(ph);
+        }
+        if exe.eq_ignore_ascii_case("explorer") {
+            return None;
+        }
+        let mut title = [0u16; 256];
+        let n = GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32);
+        let title = String::from_utf16_lossy(&title[..n.max(0) as usize]).trim().to_string();
+        // monitor + fullscreen
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let monitor = monitor_handles().iter().position(|&m| m == hmon as usize);
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        let mut wr: RECT = std::mem::zeroed();
+        let fullscreen = GetMonitorInfoW(hmon, &mut mi) != 0 && GetWindowRect(hwnd, &mut wr) != 0 && {
+            let m = mi.rcMonitor;
+            wr.left <= m.left && wr.top <= m.top && wr.right >= m.right && wr.bottom >= m.bottom
+        };
+        let name = if title.is_empty() { exe } else { title };
+        (!name.is_empty()).then_some(ForegroundApp { name, monitor, fullscreen })
+    }
+}
+
+#[cfg(not(windows))]
+pub fn foreground_app() -> Option<ForegroundApp> {
+    None
+}
+
+/// Turn a window title into something safe and tidy for a file name ("Marvel Rivals").
+pub fn file_safe_name(s: &str) -> String {
+    let cleaned: String = s.chars().map(|c| if c.is_control() || r#"<>:"/\|?*_"#.contains(c) { ' ' } else { c }).collect();
+    let mut out = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    // keep names short; cut at a char boundary
+    if out.chars().count() > 48 {
+        out = out.chars().take(48).collect::<String>().trim_end().to_string();
+    }
+    out.trim_end_matches(['.', ' ']).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn safe_names() {
+        assert_eq!(file_safe_name("Marvel Rivals  "), "Marvel Rivals");
+        assert_eq!(file_safe_name("Counter-Strike 2"), "Counter-Strike 2");
+        assert_eq!(file_safe_name("a/b:c_d*e?"), "a b c d e");
+        assert_eq!(file_safe_name("trailing..."), "trailing");
+        assert_eq!(file_safe_name(""), "");
+    }
 }

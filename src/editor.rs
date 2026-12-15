@@ -204,6 +204,7 @@ pub fn cancel(state: &SharedExport) {
     }
 }
 
+#[allow(clippy::type_complexity)]
 pub fn build_export_args(tl: &Timeline, o: &ExportOpts) -> Result<(Vec<String>, Option<(PathBuf, String)>)> {
     if tl.pieces.is_empty() {
         return Err(anyhow!("timeline is empty"));
@@ -230,7 +231,13 @@ pub fn build_export_args(tl: &Timeline, o: &ExportOpts) -> Result<(Vec<String>, 
     let first = &tl.sources[tl.pieces[0].src].info;
     let h = if o.height > 0 { o.height } else { first.height } & !1;
     let w = ((h as f64 * first.width as f64 / first.height.max(1) as f64 / 2.0).round() as u32 * 2).max(2);
-    let fps = if o.fps > 0 { o.fps as f64 } else if first.fps > 1.0 { first.fps.round() } else { 60.0 };
+    let fps = if o.fps > 0 {
+        o.fps as f64
+    } else if first.fps > 1.0 {
+        first.fps.round()
+    } else {
+        60.0
+    };
 
     for p in &tl.pieces {
         a.extend([s("-ss"), format!("{:.3}", p.start), s("-t"), format!("{:.3}", p.len()), s("-i")]);
@@ -335,10 +342,10 @@ pub fn start_export(tools: &Tools, tl: &Timeline, o: ExportOpts, state: SharedEx
             Ok(x) => x,
             Err(e) => return finish(Err(e.to_string())),
         };
-        if let Some((p, body)) = &list {
-            if let Err(e) = std::fs::write(p, body) {
-                return finish(Err(e.to_string()));
-            }
+        if let Some((p, body)) = &list
+            && let Err(e) = std::fs::write(p, body)
+        {
+            return finish(Err(e.to_string()));
         }
         let child = tools.ffmpeg().args(&args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
         let mut child = match child {
@@ -359,11 +366,11 @@ pub fn start_export(tools: &Tools, tl: &Timeline, o: ExportOpts, state: SharedEx
         });
         if let Some(out) = stdout {
             for line in BufReader::new(out).lines().map_while(Result::ok) {
-                if let Some(v) = line.strip_prefix("out_time_us=").or_else(|| line.strip_prefix("out_time_ms=")) {
-                    if let Ok(us) = v.trim().parse::<f64>() {
-                        state.lock().unwrap().progress = ((us / 1e6) / total.max(0.01)).clamp(0.0, 1.0) as f32;
-                        ctx.request_repaint();
-                    }
+                if let Some(v) = line.strip_prefix("out_time_us=").or_else(|| line.strip_prefix("out_time_ms="))
+                    && let Ok(us) = v.trim().parse::<f64>()
+                {
+                    state.lock().unwrap().progress = ((us / 1e6) / total.max(0.01)).clamp(0.0, 1.0) as f32;
+                    ctx.request_repaint();
                 }
             }
         }
@@ -407,8 +414,15 @@ mod tests {
         tl.redo();
         let vols = tl.default_volumes();
         let base = ExportOpts {
-            out: "/tmp/t/exp_q.mp4".into(), encoder: "libx264".into(), size: SizeMode::Quality(28),
-            height: 240, fps: 30, volumes: vols.clone(), separate_tracks: false, audio_kbps: 128, fast_copy: false,
+            out: "/tmp/t/exp_q.mp4".into(),
+            encoder: "libx264".into(),
+            size: SizeMode::Quality(28),
+            height: 240,
+            fps: 30,
+            volumes: vols.clone(),
+            separate_tracks: false,
+            audio_kbps: 128,
+            fast_copy: false,
         };
         let cases = vec![
             base.clone(),
@@ -418,11 +432,21 @@ mod tests {
         ];
         for o in cases {
             let (args, list) = build_export_args(&tl, &o).unwrap();
-            if let Some((p, body)) = &list { std::fs::write(p, body).unwrap(); }
+            if let Some((p, body)) = &list {
+                std::fs::write(p, body).unwrap();
+            }
             let out = tools.ffmpeg().args(&args).output().unwrap();
             assert!(out.status.success(), "{}: {}", o.out.display(), String::from_utf8_lossy(&out.stderr));
             let info = crate::ffmpeg::probe(&tools, &o.out).unwrap();
-            println!("{} dur={:.2} {}x{} tracks={:?} size={}", o.out.display(), info.duration, info.width, info.height, info.audio_tracks, info.size_bytes);
+            println!(
+                "{} dur={:.2} {}x{} tracks={:?} size={}",
+                o.out.display(),
+                info.duration,
+                info.width,
+                info.height,
+                info.audio_tracks,
+                info.size_bytes
+            );
         }
     }
 }

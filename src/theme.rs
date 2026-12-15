@@ -2,8 +2,8 @@
 //! widgets the screens are built from.
 
 use eframe::egui::{
-    self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, Pos2, Rect, Response, RichText, Sense,
-    Stroke, Ui, Vec2, epaint::text::FontTweak, epaint::text::VariationCoords,
+    self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, Pos2, Rect, Response, RichText, Sense, Stroke, Ui,
+    Vec2, epaint::text::FontTweak, epaint::text::VariationCoords,
 };
 use std::sync::Arc;
 
@@ -59,10 +59,7 @@ pub fn icon_fill(size: f32) -> FontId {
 }
 
 fn weighted(data: &'static [u8], wght: f32) -> Arc<FontData> {
-    Arc::new(FontData::from_static(data).tweak(FontTweak {
-        coords: VariationCoords::new([(b"wght", wght)]),
-        ..Default::default()
-    }))
+    Arc::new(FontData::from_static(data).tweak(FontTweak { coords: VariationCoords::new([(b"wght", wght)]), ..Default::default() }))
 }
 
 pub fn install(ctx: &egui::Context) {
@@ -71,14 +68,14 @@ pub fn install(ctx: &egui::Context) {
     fonts.font_data.insert("inter_medium".into(), weighted(INTER, 500.0));
     fonts.font_data.insert("inter_semibold".into(), weighted(INTER, 600.0));
     fonts.font_data.insert("grotesk".into(), weighted(GROTESK, 600.0));
-    fonts.font_data.insert("phosphor".into(), Arc::new(FontData::from_static(PHOSPHOR).tweak(FontTweak {
-        y_offset_factor: 0.12,
-        ..Default::default()
-    })));
-    fonts.font_data.insert("phosphor_fill".into(), Arc::new(FontData::from_static(PHOSPHOR_FILL).tweak(FontTweak {
-        y_offset_factor: 0.12,
-        ..Default::default()
-    })));
+    fonts.font_data.insert(
+        "phosphor".into(),
+        Arc::new(FontData::from_static(PHOSPHOR).tweak(FontTweak { y_offset_factor: 0.12, ..Default::default() })),
+    );
+    fonts.font_data.insert(
+        "phosphor_fill".into(),
+        Arc::new(FontData::from_static(PHOSPHOR_FILL).tweak(FontTweak { y_offset_factor: 0.12, ..Default::default() })),
+    );
     // Every family falls back to egui's default fonts (symbols) and to the icon font.
     let defaults = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
     let with = |first: &str| {
@@ -330,7 +327,12 @@ fn kind_colors(kind: Kind, hovered: bool, enabled: bool) -> (Color32, Color32, C
     let (fill, text, sub, stroke) = match kind {
         Kind::Light => (if hovered { Color32::WHITE } else { TEXT }, BG, Color32::from_rgb(0x3F, 0x44, 0x50), Stroke::NONE),
         Kind::Red => (if hovered { RED_HOVER } else { RED }, Color32::WHITE, Color32::WHITE, Stroke::NONE),
-        Kind::Dark => (if hovered { SURFACE2 } else { SURFACE }, TEXT, MUTED, Stroke::new(1.0, if hovered { Color32::from_rgb(0x3A, 0x3F, 0x4A) } else { BORDER2 })),
+        Kind::Dark => (
+            if hovered { SURFACE2 } else { SURFACE },
+            TEXT,
+            MUTED,
+            Stroke::new(1.0, if hovered { Color32::from_rgb(0x3A, 0x3F, 0x4A) } else { BORDER2 }),
+        ),
         Kind::Grey => (if hovered { RAISED_HOVER } else { RAISED }, TEXT, MUTED, Stroke::NONE),
     };
     if enabled {
@@ -357,11 +359,7 @@ pub fn action_tile(ui: &mut Ui, width: f32, icon_glyph: &str, label: &str, hotke
         medium(12.0),
         sub,
     );
-    if enabled {
-        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-    } else {
-        resp
-    }
+    if enabled { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp }
 }
 
 /// Text button with an optional leading icon.
@@ -380,11 +378,7 @@ pub fn button(ui: &mut Ui, icon_glyph: Option<&str>, label: &str, kind: Kind, en
     let (fill, col, _, stroke) = kind_colors(kind, enabled && resp.hovered(), enabled);
     ui.painter().rect(rect, 10.0, fill, stroke, egui::StrokeKind::Inside);
     ui.painter().galley(rect.center() - galley.size() / 2.0, galley, col);
-    if enabled {
-        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-    } else {
-        resp
-    }
+    if enabled { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp }
 }
 
 /// Square icon-only button with a tooltip.
@@ -405,6 +399,12 @@ pub fn bar(ui: &mut Ui, frac: f32, color: Color32) {
 /// Dark placeholder box with an icon and a line of text in the middle.
 pub fn empty_state(ui: &Ui, rect: Rect, icon_glyph: &str, line: &str) {
     let p = ui.painter();
-    p.text(rect.center() - egui::vec2(0.0, 14.0), egui::Align2::CENTER_CENTER, icon_glyph, regular(34.0), Color32::from_rgb(0x4A, 0x4F, 0x5A));
+    p.text(
+        rect.center() - egui::vec2(0.0, 14.0),
+        egui::Align2::CENTER_CENTER,
+        icon_glyph,
+        regular(34.0),
+        Color32::from_rgb(0x4A, 0x4F, 0x5A),
+    );
     p.text(rect.center() + egui::vec2(0.0, 18.0), egui::Align2::CENTER_CENTER, line, regular(14.0), MUTED);
 }

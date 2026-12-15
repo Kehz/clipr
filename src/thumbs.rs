@@ -94,12 +94,11 @@ fn cache_paths(path: &Path) -> Option<(PathBuf, PathBuf)> {
 
 fn make(tools: &Tools, path: &Path) -> Option<(image::RgbaImage, f64)> {
     let cached = cache_paths(path);
-    if let Some((png, txt)) = &cached {
-        if let (Ok(img), Ok(d)) = (image::open(png), std::fs::read_to_string(txt)) {
-            if let Ok(d) = d.trim().parse::<f64>() {
-                return Some((img.to_rgba8(), d));
-            }
-        }
+    if let Some((png, txt)) = &cached
+        && let (Ok(img), Ok(d)) = (image::open(png), std::fs::read_to_string(txt))
+        && let Ok(d) = d.trim().parse::<f64>()
+    {
+        return Some((img.to_rgba8(), d));
     }
     let info = ffmpeg::probe(tools, path).ok()?;
     // A third of the way in (max 10 s): the first frame is often a black or static screen.
