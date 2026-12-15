@@ -1,0 +1,838 @@
+//! The editor: preview, transport, timeline (drag to select, amber IN/OUT handles), audio and export.
+
+use super::*;
+use crate::theme::Kind;
+
+const SIDE_W: f32 = 300.0;
+
+impl ClipApp {
+    pub(super) fn ui_editor(&mut self, ui: &mut egui::Ui) {
+        if self.ed.tl.pieces.is_empty() {
+            self.tab = Tab::Clips; // nothing to edit
+            return;
+        }
+        let total = self.ed.tl.duration();
+        let mut want: Vec<&str> = Vec::new();
+        let mut back = false;
+        let mut export_click = false;
+
+        // ---------------- header: back, title, undo/redo, export
+        let exporting = self.ed.export.lock().unwrap().running;
+        let progress = self.ed.export.lock().unwrap().progress;
+        ui.horizontal(|ui| {
+            if theme::icon_button(ui, icon::BACK, "Back to clips (Esc)", Kind::Grey, true).clicked() {
+                back = true;
+            }
+            ui.add_space(4.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                let srcs = &self.ed.tl.sources;
+                let title = if srcs.len() == 1 { super::record::clip_title(&srcs[0].file) } else { format!("{} clips merged", srcs.len()) };
+                let names: Vec<String> = srcs.iter().map(|s| s.file.file_name().unwrap_or_default().to_string_lossy().to_string()).collect();
+                ui.label(RichText::new(title).font(theme::display(17.0)).color(theme::TEXT)).on_hover_text(names.join("\n"));
+                let i = &srcs[0].info;
+                let tracks = self.ed.tl.audio_tracks().len();
+                ui.label(
+                    RichText::new(format!(
+                        "{}×{} · {:.0} fps · {} audio track{} · {}",
+                        i.width,
+                        i.height,
+                        i.fps,
+                        tracks,
+                        if tracks == 1 { "" } else { "s" },
+                        fmt_time(total)
+                    ))
+                    .size(12.0)
+                    .color(theme::MUTED),
+                );
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let label = if exporting { format!("Exporting {:.0}%", progress * 100.0) } else { "Export".to_string() };
+                if theme::button(ui, Some(icon::EXPORT), &label, Kind::Red, !exporting).clicked() {
+                    export_click = true;
+                }
+                if theme::icon_button(ui, icon::REDO, "Redo (Ctrl+Y)", Kind::Dark, self.ed.tl.can_redo()).clicked() {
+                    want.push("redo");
+                }
+                if theme::icon_button(ui, icon::UNDO, "Undo (Ctrl+Z)", Kind::Dark, self.ed.tl.can_undo()).clicked() {
+                    want.push("undo");
+                }
+            });
+        });
+        // hairline under the editor header
+        let y = ui.cursor().top() + 6.0;
+        ui.painter().hline(ui.max_rect().x_range(), y, egui::Stroke::new(1.0, theme::BORDER));
+        ui.add_space(18.0);
+
+        if back || ui.input(|i| i.key_pressed(egui::Key::Escape)) && self.ed.mark_in.is_none() && self.ed.mark_out.is_none() {
+            self.go(Tab::Clips);
+            return;
+        }
+
+        let ed = &mut self.ed;
+
+        // ---------------- playback clock: follows the audio actually played when there is audio
+        if ed.playing {
+            match &ed.audio {
+                Some(a) => {
+                    ed.playhead = a.position();
+                    if a.finished() {
+                        ed.playing = false;
+                    }
+                }
+                None => ed.playhead += ed.last_tick.elapsed().as_secs_f64(),
+            }
+            if ed.playhead >= total {
+                ed.playhead = total;
+                ed.playing = false;
+            }
+            ui.ctx().request_repaint_after(Duration::from_millis(16));
+        }
+        ed.last_tick = Instant::now();
+        ed.playhead = ed.playhead.clamp(0.0, total);
+
+        // ---------------- keyboard
+        let fps = ed.tl.sources[0].info.fps.max(1.0);
+        if !ui.ctx().egui_wants_keyboard_input() {
+            ui.input(|i| {
+                let step = if i.modifiers.shift { 1.0 } else { 1.0 / fps };
+                if i.key_pressed(egui::Key::ArrowLeft) {
+                    ed.playhead -= step;
+                }
+                if i.key_pressed(egui::Key::ArrowRight) {
+                    ed.playhead += step;
+                }
+                if i.key_pressed(egui::Key::Space) {
+                    want.push("play");
+                }
+                if i.key_pressed(egui::Key::I) {
+                    want.push("in");
+                }
+                if i.key_pressed(egui::Key::O) {
+                    want.push("out");
+                }
+                if i.key_pressed(egui::Key::Delete) {
+                    want.push("cut");
+                }
+                if i.modifiers.command && i.key_pressed(egui::Key::Z) {
+                    want.push(if i.modifiers.shift { "redo" } else { "undo" });
+                }
+                if i.modifiers.command && i.key_pressed(egui::Key::Y) {
+                    want.push("redo");
+                }
+            });
+        }
+
+        // ---------------- preview frame: continuous decode while playing, single frames when scrubbing
+        if let (true, Some(v)) = (ed.playing, &ed.video) {
+            if let Some(img) = v.frame_for(ed.playhead) {
+                match &mut ed.texture {
+                    Some(t) => t.set(img, egui::TextureOptions::LINEAR),
+                    None => ed.texture = Some(ui.ctx().load_texture("preview", img, egui::TextureOptions::LINEAR)),
+                }
+            }
+            ed.last_req = None; // fetch an exact frame again once playback stops
+        } else if let Some((piece, src_t)) = ed.tl.locate(ed.playhead.min(total - 0.001)) {
+            let key = (piece, (src_t * 20.0).round() / 20.0);
+            if ed.last_req != Some(key) {
+                ed.last_req = Some(key);
+                ed.frame_gen += 1;
+                let file = ed.tl.sources[ed.tl.pieces[piece].src].file.clone();
+                let _ = ed.req_tx.send((file, src_t, ed.frame_gen));
+            }
+        }
+        if let Some((g, img)) = ed.frame.lock().unwrap().take() {
+            if g > ed.shown_gen {
+                ed.shown_gen = g;
+                match &mut ed.texture {
+                    Some(t) => t.set(img, egui::TextureOptions::LINEAR),
+                    None => ed.texture = Some(ui.ctx().load_texture("preview", img, egui::TextureOptions::LINEAR)),
+                }
+            }
+        }
+
+        // ---------------- timeline thumbnails: request any missing strips, upload finished ones
+        for src in &ed.tl.sources {
+            let mut map = ed.thumbs.lock().unwrap();
+            if !map.contains_key(&src.file) {
+                map.insert(src.file.clone(), None);
+                let (file, dur, slot) = (src.file.clone(), src.info.duration, ed.thumbs.clone());
+                let (det, ctx) = (self.detect.clone(), ui.ctx().clone());
+                std::thread::spawn(move || {
+                    let tools = match det.lock().unwrap().clone() {
+                        Some(Ok((t, _))) => t,
+                        _ => return,
+                    };
+                    let count = (dur.ceil() as u32).clamp(8, 80);
+                    if let Ok(img) = ffmpeg::thumb_strip(&tools, &file, dur, count, 72) {
+                        let ci = egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
+                        slot.lock().unwrap().insert(file, Some(ci));
+                        ctx.request_repaint();
+                    }
+                });
+            } else if !ed.thumb_tex.contains_key(&src.file) {
+                if let Some(Some(img)) = map.get_mut(&src.file).map(|o| o.take()) {
+                    let tex = ui.ctx().load_texture(format!("thumbs:{}", src.file.display()), img, egui::TextureOptions::LINEAR);
+                    ed.thumb_tex.insert(src.file.clone(), tex);
+                }
+            }
+        }
+
+        // ---------------- layout: main column + sidebar
+        let avail = ui.available_width();
+        let side_w = if avail < 1000.0 { 270.0 } else { SIDE_W };
+        let main_w = avail - side_w - 24.0;
+        let mut add_clicked = false;
+        let mut piece_action: Option<(usize, i32)> = None;
+        let mut export_cancel = false;
+        let mut open_result: Option<(PathBuf, bool)> = None;
+
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(main_w);
+                    // ---- preview
+                    let max_h = (ui.ctx().content_rect().height() - 470.0).clamp(200.0, 560.0);
+                    let h = (main_w * 9.0 / 16.0).min(max_h);
+                    let (rect, _) = ui.allocate_exact_size(egui::vec2(main_w, h), egui::Sense::hover());
+                    ui.painter().rect_filled(rect, 14.0, Color32::BLACK);
+                    if let Some(t) = &ed.texture {
+                        let s = t.resolution_vec2();
+                        let scale = (rect.height() / s.y).min(rect.width() / s.x);
+                        let r = egui::Rect::from_center_size(rect.center(), s * scale);
+                        egui::Image::new((t.id(), r.size())).corner_radius(if (r.width() - rect.width()).abs() < 2.0 { 14.0 } else { 0.0 }).paint_at(ui, r);
+                    }
+
+                    // ---- transport
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let (r, resp) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::click());
+                        let fill = if resp.hovered() { Color32::WHITE } else { theme::TEXT };
+                        ui.painter().circle_filled(r.center(), 20.0, fill);
+                        let glyph = if ed.playing { icon::PAUSE } else { icon::PLAY };
+                        ui.painter().text(r.center() + egui::vec2(if ed.playing { 0.0 } else { 1.0 }, 0.0), egui::Align2::CENTER_CENTER, glyph, theme::icon_fill(17.0), theme::BG);
+                        if resp.on_hover_text("Play / pause (Space)").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            want.push("play");
+                        }
+                        ui.add_space(4.0);
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        ui.label(RichText::new(fmt_time(ed.playhead)).font(theme::semibold(15.0)).color(theme::TEXT));
+                        ui.label(RichText::new(format!("/ {}", fmt_time(total))).size(15.0).color(theme::MUTED));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| match (ed.mark_in, ed.mark_out) {
+                            (Some(a), Some(b)) => {
+                                ui.label(RichText::new(format!("{:.1} s", (b - a).abs())).font(theme::semibold(13.0)).color(theme::TEXT));
+                                ui.label(RichText::new(format!("Selection {} – {} ·", fmt_time(a.min(b)), fmt_time(a.max(b)))).size(13.0).color(theme::MUTED));
+                            }
+                            (Some(a), None) => {
+                                ui.label(RichText::new(format!("IN at {} · press O to set OUT", fmt_time(a))).size(13.0).color(theme::MUTED));
+                            }
+                            (None, Some(b)) => {
+                                ui.label(RichText::new(format!("OUT at {} · press I to set IN", fmt_time(b))).size(13.0).color(theme::MUTED));
+                            }
+                            _ => {
+                                ui.label(RichText::new("Drag across the timeline to select · I / O set marks").size(13.0).color(theme::MUTED));
+                            }
+                        });
+                    });
+
+                    // ---- timeline card
+                    ui.add_space(10.0);
+                    egui::Frame::new().fill(theme::SURFACE).corner_radius(14).inner_margin(egui::Margin { left: 16, right: 16, top: 12, bottom: 14 }).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        timeline(ui, ed, total, &mut want);
+                        ui.add_space(8.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                            let has_sel = ed.mark_in.is_some() && ed.mark_out.is_some();
+                            if theme::button(ui, Some(icon::CHECK), "Keep selection", Kind::Grey, has_sel).on_hover_text("Keep only the selected part (double-click the selection)").clicked() {
+                                want.push("keep");
+                            }
+                            if theme::button(ui, Some(icon::SCISSORS), "Cut selection", Kind::Grey, has_sel).on_hover_text("Remove the selected part (Delete)").clicked() {
+                                want.push("cut");
+                            }
+                            if theme::button(ui, Some(icon::TRIM_START), "Trim start", Kind::Grey, true).on_hover_text("Remove everything before the playhead").clicked() {
+                                want.push("trim_start");
+                            }
+                            if theme::button(ui, Some(icon::TRIM_END), "Trim end", Kind::Grey, true).on_hover_text("Remove everything after the playhead").clicked() {
+                                want.push("trim_end");
+                            }
+                            if ed.mark_in.is_some() || ed.mark_out.is_some() {
+                                if theme::icon_button(ui, icon::X, "Clear the selection", Kind::Grey, true).clicked() {
+                                    want.push("clear");
+                                }
+                            }
+                        });
+                    });
+                });
+
+                // ---------------- sidebar
+                let mut side = |ui: &mut egui::Ui| {
+                    ui.set_width(side_w);
+                    // audio
+                    let tracks = ed.tl.audio_tracks();
+                    ed.volumes.resize(tracks.len(), 1.0);
+                    ed.muted_from.resize(tracks.len(), None);
+                    if !tracks.is_empty() {
+                        theme::card(ui, |ui| {
+                            theme::card_title(ui, "Audio");
+                            ui.add_space(2.0);
+                            for (k, name) in tracks.iter().enumerate() {
+                                let muted = ed.volumes[k] <= 0.0;
+                                ui.horizontal(|ui| {
+                                    let kind = if muted { Kind::Red } else { Kind::Grey };
+                                    let r = theme::icon_button(ui, if muted { icon::SPEAKER_X } else { icon::SPEAKER }, if muted { "Unmute" } else { "Mute" }, kind, !ed.fast_copy);
+                                    if r.clicked() {
+                                        if muted {
+                                            ed.volumes[k] = ed.muted_from[k].take().filter(|v| *v > 0.0).unwrap_or(1.0);
+                                        } else {
+                                            ed.muted_from[k] = Some(ed.volumes[k]);
+                                            ed.volumes[k] = 0.0;
+                                        }
+                                    }
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 2.0;
+                                        let val = if muted { RichText::new("Muted").color(theme::RED_TEXT) } else { RichText::new(format!("{:.0}%", ed.volumes[k] * 100.0)).color(theme::MUTED) };
+                                        theme::kv(ui, name, val.size(13.0));
+                                        ui.spacing_mut().slider_width = ui.available_width() - 4.0;
+                                        let mut pct = ed.volumes[k] * 100.0;
+                                        if ui.add_enabled(!ed.fast_copy, egui::Slider::new(&mut pct, 0.0..=200.0).show_value(false)).changed() {
+                                            ed.volumes[k] = pct / 100.0;
+                                            ed.muted_from[k] = None; // a manual change replaces the remembered volume
+                                        }
+                                    });
+                                });
+                            }
+                            if ed.fast_copy {
+                                ui.label(RichText::new("Fast export keeps the audio as it is.").size(12.0).color(theme::MUTED));
+                            }
+                        });
+                        ui.add_space(16.0);
+                    }
+
+                    // export
+                    theme::card(ui, |ui| {
+                        theme::card_title(ui, "Export");
+                        #[derive(Clone, PartialEq)]
+                        enum P {
+                            Original,
+                            Discord,
+                            Custom,
+                        }
+                        let mut p = match ed.preset {
+                            Preset::Original => P::Original,
+                            Preset::Mb(m) if (m - 10.0).abs() < 0.01 => P::Discord,
+                            _ => P::Custom,
+                        };
+                        if theme::segmented_on_card(ui, &mut p, &[(P::Original, "Original".into()), (P::Discord, "Discord".into()), (P::Custom, "Custom".into())]) {
+                            ed.preset = match p {
+                                P::Original => Preset::Original,
+                                P::Discord => Preset::Mb(10.0),
+                                P::Custom => Preset::Custom,
+                            };
+                            if p != P::Custom {
+                                ed.fast_copy = false;
+                            }
+                        }
+                        let src = &ed.tl.sources[0].info;
+                        match p {
+                            P::Original => {
+                                ui.label(RichText::new("Quality").color(theme::MUTED));
+                                theme::segmented_on_card(ui, &mut ed.quality, &[(18, "High".into()), (23, "Good".into()), (28, "Small".into())]);
+                            }
+                            P::Discord => {
+                                ui.label(RichText::new("Fits Discord's free 10 MB upload limit.").size(12.0).color(theme::MUTED));
+                            }
+                            P::Custom => {
+                                ui.checkbox(&mut ed.fast_copy, "Fast (no re-encode; cuts snap to keyframes)");
+                                ui.add_enabled_ui(!ed.fast_copy, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new("Target size").color(theme::MUTED));
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            ui.add(egui::DragValue::new(&mut ed.custom_mb).range(1.0..=4000.0).suffix(" MB"));
+                                        });
+                                    });
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new("Resolution").color(theme::MUTED));
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            egui::ComboBox::from_id_salt("eh")
+                                                .width(120.0)
+                                                .selected_text(if ed.height == 0 { "Source".into() } else { format!("{}p", ed.height) })
+                                                .show_ui(ui, |ui| {
+                                                    for h in [0, 1440, 1080, 720, 480] {
+                                                        ui.selectable_value(&mut ed.height, h, if h == 0 { "Source".into() } else { format!("{h}p") });
+                                                    }
+                                                });
+                                        });
+                                    });
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new("Frame rate").color(theme::MUTED));
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            egui::ComboBox::from_id_salt("ef")
+                                                .width(120.0)
+                                                .selected_text(if ed.fps == 0 { "Source".into() } else { format!("{} fps", ed.fps) })
+                                                .show_ui(ui, |ui| {
+                                                    for f in [0, 60, 30] {
+                                                        ui.selectable_value(&mut ed.fps, f, if f == 0 { "Source".into() } else { format!("{f} fps") });
+                                                    }
+                                                });
+                                        });
+                                    });
+                                });
+                            }
+                        }
+                        ui.separator();
+                        let height = if ed.height == 0 || ed.fast_copy { src.height } else { ed.height.min(src.height) };
+                        let fps_out = if ed.fps == 0 || ed.fast_copy { src.fps.round() as u32 } else { ed.fps };
+                        theme::kv(ui, "Resolution", format!("{height}p · {fps_out} fps"));
+                        theme::kv(ui, "Format", if ed.fast_copy { "MP4 (original video)" } else { "H.264 MP4" });
+                        // rough estimate from the sources' bitrates
+                        let est_mb: f64 = ed
+                            .tl
+                            .pieces
+                            .iter()
+                            .map(|pc| {
+                                let s = &ed.tl.sources[pc.src].info;
+                                s.size_bytes as f64 / s.duration.max(0.1) * pc.len()
+                            })
+                            .sum::<f64>()
+                            / 1e6;
+                        let est = match ed.preset {
+                            Preset::Mb(m) if !ed.fast_copy => format!("≤ {m:.0} MB"),
+                            Preset::Custom if !ed.fast_copy => format!("≤ {:.0} MB", ed.custom_mb),
+                            _ => format!("≈ {est_mb:.0} MB"),
+                        };
+                        theme::kv(ui, "Estimated size", RichText::new(est).font(theme::semibold(14.0)).color(theme::GREEN));
+                        if tracks.len() > 1 {
+                            ui.add_enabled(!ed.fast_copy, egui::Checkbox::new(&mut ed.separate_tracks, "Keep separate audio tracks"))
+                                .on_hover_text("Track 1 is always the mix; the separate tracks follow it.");
+                        }
+
+                        let st = ed.export.lock().unwrap();
+                        if st.running {
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.add(egui::ProgressBar::new(st.progress).show_percentage().desired_width(ui.available_width() - 48.0).fill(theme::RED));
+                                if theme::icon_button(ui, icon::X, "Cancel the export", Kind::Grey, true).clicked() {
+                                    export_cancel = true;
+                                }
+                            });
+                        } else {
+                            match &st.result {
+                                Some(Ok(p)) => {
+                                    let size = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+                                    ui.add_space(4.0);
+                                    ui.label(RichText::new(format!("{}  Saved {} ({})", icon::CHECK_CIRCLE, p.file_name().unwrap_or_default().to_string_lossy(), fmt_size(size))).size(13.0).color(theme::GREEN));
+                                    ui.horizontal(|ui| {
+                                        if theme::button(ui, Some(icon::PLAY), "Play", Kind::Grey, true).clicked() {
+                                            open_result = Some((p.clone(), false));
+                                        }
+                                        if theme::button(ui, Some(icon::FOLDER), "Show", Kind::Grey, true).clicked() {
+                                            open_result = Some((p.clone(), true));
+                                        }
+                                    });
+                                }
+                                Some(Err(e)) => {
+                                    ui.label(RichText::new(format!("{}  Export failed", icon::WARNING)).color(theme::RED_TEXT)).on_hover_text(e.as_str());
+                                }
+                                None => {}
+                            }
+                        }
+                    });
+
+                    // clips on the timeline
+                    ui.add_space(16.0);
+                    theme::card(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            theme::card_title(ui, "Clips on timeline");
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if theme::icon_button(ui, icon::PLUS, "Add another clip to the end", Kind::Grey, true).clicked() {
+                                    add_clicked = true;
+                                }
+                            });
+                        });
+                        for (i, p) in ed.tl.pieces.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                                ui.painter().circle_filled(r.center(), 4.0, piece_color(p.src));
+                                let name = super::record::clip_title(&ed.tl.sources[p.src].file);
+                                ui.label(RichText::new(format!("{name}  {}–{}", fmt_time(p.start), fmt_time(p.end))).size(12.5).color(theme::SUBTLE));
+                                if ed.tl.pieces.len() > 1 {
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if ui.small_button(icon::X).on_hover_text("Remove").clicked() {
+                                            piece_action = Some((i, 0));
+                                        }
+                                        if ui.small_button("▼").on_hover_text("Move later").clicked() {
+                                            piece_action = Some((i, 1));
+                                        }
+                                        if ui.small_button("▲").on_hover_text("Move earlier").clicked() {
+                                            piece_action = Some((i, -1));
+                                        }
+                                    });
+                                }
+                            });
+                        }
+                    });
+                };
+                ui.add_space(16.0);
+                ui.vertical(|ui| side(ui));
+            });
+        });
+
+        let ed = &mut self.ed;
+        match piece_action {
+            Some((i, -1)) => ed.tl.move_piece(i, true),
+            Some((i, 1)) => ed.tl.move_piece(i, false),
+            Some((i, _)) => ed.tl.delete_piece(i),
+            None => {}
+        }
+        if piece_action.is_some() {
+            ed.last_req = None;
+        }
+        if export_cancel {
+            editor::cancel(&ed.export);
+        }
+        if let Some((p, show)) = open_result {
+            if show { reveal_path(&p) } else { open_path(&p) }
+        }
+
+        // ---------------- apply actions
+        let total = ed.tl.duration();
+        for w in want {
+            let ph = ed.playhead;
+            match w {
+                "play" => {
+                    if ed.playhead >= total - 0.01 {
+                        ed.playhead = 0.0;
+                    }
+                    ed.playing = !ed.playing;
+                    ed.audio = None;
+                    ed.video = None;
+                    if ed.playing {
+                        let det = self.detect.lock().unwrap().clone();
+                        if let Some(Ok((tools, _))) = det {
+                            // Audio for the rest of the timeline from the playhead, with export volumes.
+                            let mut segs = Vec::new();
+                            let mut vsegs = Vec::new();
+                            if let Some((first, src_t)) = ed.tl.locate(ed.playhead) {
+                                let offsets = ed.tl.piece_offsets();
+                                for (i, p) in ed.tl.pieces.iter().enumerate().skip(first) {
+                                    let src = &ed.tl.sources[p.src];
+                                    let start = if i == first { src_t } else { p.start };
+                                    let tracks = (0..src.info.audio_tracks.len())
+                                        .map(|k| (k, ed.volumes.get(k).copied().unwrap_or(1.0)))
+                                        .filter(|(_, v)| *v > 0.0)
+                                        .collect();
+                                    segs.push(crate::preview_audio::Seg { file: src.file.clone(), start, len: p.end - start, tracks });
+                                    // smooth picture: decode continuously from the playhead
+                                    vsegs.push(crate::preview_video::Seg {
+                                        file: src.file.clone(),
+                                        start,
+                                        len: p.end - start,
+                                        tl_start: offsets[i] + (start - p.start),
+                                        src_w: src.info.width,
+                                        src_h: src.info.height,
+                                    });
+                                }
+                            }
+                            ed.video = Some(crate::preview_video::VideoPreview::start(&tools, vsegs, ui.ctx().clone()));
+                            match crate::preview_audio::AudioPreview::start(&tools, segs, ed.playhead) {
+                                Ok(a) => ed.audio = Some(a),
+                                Err(e) => self.log.push((Instant::now(), format!("Preview audio unavailable: {e}"), true)),
+                            }
+                        }
+                    }
+                }
+                "in" => {
+                    ed.mark_in = Some(ph);
+                    if ed.mark_out.is_some_and(|o| o <= ph) {
+                        ed.mark_out = None; // IN set past OUT: start a new selection
+                    }
+                }
+                "out" => {
+                    ed.mark_out = Some(ph);
+                    if ed.mark_in.is_some_and(|i| i >= ph) {
+                        ed.mark_in = None;
+                    }
+                }
+                "cut" => {
+                    if let (Some(a), Some(b)) = (ed.mark_in, ed.mark_out) {
+                        ed.tl.remove_range(a, b);
+                        ed.playhead = a.min(b);
+                        ed.mark_in = None;
+                        ed.mark_out = None;
+                    }
+                }
+                "keep" => {
+                    if let (Some(a), Some(b)) = (ed.mark_in, ed.mark_out) {
+                        let (a, b) = (a.min(b), a.max(b));
+                        ed.tl.remove_range(b, total);
+                        ed.tl.remove_range(0.0, a);
+                        ed.playhead = 0.0;
+                        ed.mark_in = None;
+                        ed.mark_out = None;
+                    }
+                }
+                "trim_start" => {
+                    ed.tl.remove_range(0.0, ph);
+                    ed.playhead = 0.0;
+                    ed.mark_in = None;
+                    ed.mark_out = None;
+                }
+                "trim_end" => {
+                    ed.tl.remove_range(ph, total);
+                    ed.mark_in = None;
+                    ed.mark_out = None;
+                }
+                "clear" => {
+                    ed.mark_in = None;
+                    ed.mark_out = None;
+                }
+                "undo" => ed.tl.undo(),
+                "redo" => ed.tl.redo(),
+                _ => {}
+            }
+            if w != "play" && w != "in" && w != "out" && w != "clear" {
+                ed.playing = false; // the timeline changed under the playback
+            }
+            ed.last_req = None;
+        }
+        if !ed.playing {
+            ed.audio = None;
+            ed.video = None;
+        }
+
+        if export_click {
+            self.start_export_dialog(ui.ctx());
+        }
+        if add_clicked {
+            if let Some(files) = rfd::FileDialog::new().add_filter("Video", &["mp4", "mkv", "mov", "webm", "ts"]).pick_files() {
+                self.open_in_editor(&files, true);
+            }
+        }
+    }
+
+    /// Ask where to save, then export with the chosen settings.
+    fn start_export_dialog(&mut self, ctx: &egui::Context) {
+        let ed = &mut self.ed;
+        if ed.tl.pieces.is_empty() {
+            return;
+        }
+        let first = &ed.tl.sources[ed.tl.pieces[0].src].file;
+        let stem = first.file_stem().unwrap_or_default().to_string_lossy().to_string();
+        let stem = stem.split("_edit").next().unwrap_or(&stem).to_string();
+        let dir = self.cfg.output_dir.join(EDITED_DIR);
+        let _ = std::fs::create_dir_all(&dir);
+        let Some(out) = rfd::FileDialog::new().set_directory(&dir).set_file_name(format!("{stem}_edit.mp4")).add_filter("MP4", &["mp4"]).save_file() else {
+            return;
+        };
+        let det = self.detect.lock().unwrap().clone();
+        if let Some(Ok((tools, encs))) = det {
+            // Exports default to H.264 so they play everywhere (Discord, phones).
+            let encoder = ffmpeg::best_encoder(&encs, ffmpeg::Codec::H264).unwrap_or("libx264".into());
+            let opts = ExportOpts {
+                out,
+                encoder,
+                size: match ed.preset {
+                    Preset::Original => SizeMode::Quality(ed.quality),
+                    Preset::Mb(m) => SizeMode::TargetMb(m),
+                    Preset::Custom => SizeMode::TargetMb(ed.custom_mb),
+                },
+                height: if ed.preset == Preset::Custom { ed.height } else { 0 },
+                fps: if ed.preset == Preset::Custom { ed.fps } else { 0 },
+                volumes: ed.volumes.clone(),
+                separate_tracks: ed.separate_tracks,
+                audio_kbps: self.cfg.audio_bitrate_k.min(160),
+                fast_copy: ed.fast_copy,
+            };
+            editor::start_export(&tools, &ed.tl, opts, ed.export.clone(), ctx.clone());
+        }
+    }
+}
+
+fn piece_color(src: usize) -> Color32 {
+    [theme::BLUE, theme::AMBER, theme::GREEN, Color32::from_rgb(0xC0, 0x84, 0xFC)][src % 4]
+}
+
+/// Ruler + thumbnail track with the selection, handles and playhead. Handles all mouse input.
+fn timeline(ui: &mut egui::Ui, ed: &mut EditorUi, total: f64, want: &mut Vec<&str>) {
+    let ruler_h = 18.0;
+    let bar_h = 72.0;
+    let (full, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ruler_h + 6.0 + bar_h), egui::Sense::click_and_drag());
+    let rect = egui::Rect::from_min_max(egui::pos2(full.left() + 7.0, full.top() + ruler_h + 6.0), egui::pos2(full.right() - 7.0, full.bottom()));
+    let painter = ui.painter_at(full.expand(2.0));
+    let total_f = total.max(0.001);
+    let x_of = |t: f64| rect.left() + (t / total_f) as f32 * rect.width();
+    let t_of = |x: f32| (((x - rect.left()) / rect.width()) as f64 * total).clamp(0.0, total);
+
+    // ruler
+    let steps = [0.5, 1.0, 2.0, 3.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0];
+    let step = steps.iter().copied().find(|s| (s / total_f) as f32 * rect.width() >= 64.0).unwrap_or(1200.0);
+    let mut t = 0.0;
+    while t <= total + 1e-6 {
+        let x = x_of(t);
+        let label = if step < 1.0 { format!("{}:{:04.1}", (t / 60.0) as u64, t % 60.0) } else { format!("{}:{:02}", (t / 60.0) as u64, (t % 60.0) as u64) };
+        let anchor = if x - rect.left() < 16.0 { egui::Align2::LEFT_TOP } else if rect.right() - x < 16.0 { egui::Align2::RIGHT_TOP } else { egui::Align2::CENTER_TOP };
+        painter.text(egui::pos2(x, full.top()), anchor, label, theme::regular(11.0), theme::MUTED);
+        painter.line_segment([egui::pos2(x, full.top() + 15.0), egui::pos2(x, rect.top() - 2.0)], egui::Stroke::new(1.0, theme::BORDER2));
+        t += step;
+    }
+
+    // track: thumbnails per piece
+    painter.rect_filled(rect, 10.0, Color32::BLACK);
+    let offsets = ed.tl.piece_offsets();
+    let track_painter = painter.with_clip_rect(rect);
+    for (i, p) in ed.tl.pieces.iter().enumerate() {
+        let r = egui::Rect::from_x_y_ranges(x_of(offsets[i])..=x_of(offsets[i] + p.len()), rect.y_range());
+        let src = &ed.tl.sources[p.src];
+        if let Some(tex) = ed.thumb_tex.get(&src.file) {
+            // Tile thumbnails at their real aspect ratio (never stretched): each tile shows the
+            // strip frame nearest to the time at its centre.
+            let d = src.info.duration.max(0.001);
+            let [tw, th] = tex.resolution();
+            let aspect = src.info.width.max(1) as f32 / src.info.height.max(1) as f32;
+            let frame_px = (th as f32 * aspect).round().max(1.0);
+            let count = ((tw as f32 / frame_px).round() as usize).max(1);
+            let tile_w = (r.height() * aspect).max(8.0);
+            let piece_painter = track_painter.with_clip_rect(r.intersect(rect));
+            let mut x = r.left();
+            while x < r.right() {
+                let center_x = (x + tile_w / 2.0).min(r.right());
+                let t_src = p.start + ((center_x - r.left()) / r.width().max(1.0)) as f64 * p.len();
+                let idx = ((t_src / d * count as f64) as usize).min(count - 1);
+                let uv = egui::Rect::from_min_max(egui::pos2(idx as f32 / count as f32, 0.0), egui::pos2((idx + 1) as f32 / count as f32, 1.0));
+                piece_painter.image(tex.id(), egui::Rect::from_min_size(egui::pos2(x, r.top()), egui::vec2(tile_w, r.height())), uv, Color32::WHITE);
+                x += tile_w;
+            }
+        } else {
+            track_painter.rect_filled(r, 0.0, theme::RAISED);
+        }
+        if ed.tl.sources.len() > 1 {
+            let strip = egui::Rect::from_x_y_ranges(r.x_range(), (r.bottom() - 3.0)..=r.bottom());
+            track_painter.rect_filled(strip, 0.0, piece_color(p.src));
+        }
+        if i > 0 {
+            track_painter.line_segment([r.left_top(), r.left_bottom()], egui::Stroke::new(2.0, Color32::BLACK));
+        }
+    }
+
+    // selection: dim the outside, amber frame + handles
+    let amber = theme::AMBER;
+    if let (Some(a), Some(b)) = (ed.mark_in, ed.mark_out) {
+        let (xa, xb) = (x_of(a.min(b)), x_of(a.max(b)));
+        track_painter.rect_filled(egui::Rect::from_x_y_ranges(rect.left()..=xa, rect.y_range()), 0.0, theme::scrim(0.72));
+        track_painter.rect_filled(egui::Rect::from_x_y_ranges(xb..=rect.right(), rect.y_range()), 0.0, theme::scrim(0.72));
+        painter.rect_stroke(egui::Rect::from_x_y_ranges(xa..=xb, rect.y_range()), 6.0, egui::Stroke::new(3.0, amber), egui::StrokeKind::Inside);
+    }
+    for (m, left) in [(ed.mark_in, true), (ed.mark_out, false)] {
+        if let Some(t) = m {
+            let x = x_of(t);
+            let h = egui::Rect::from_x_y_ranges((x - 7.0)..=(x + 7.0), rect.y_range());
+            let cr = if left { egui::CornerRadius { nw: 6, sw: 6, ne: 0, se: 0 } } else { egui::CornerRadius { nw: 0, sw: 0, ne: 6, se: 6 } };
+            painter.rect_filled(h, cr, amber);
+            painter.rect_filled(egui::Rect::from_center_size(h.center(), egui::vec2(2.0, 22.0)), 1.0, theme::BG);
+        }
+    }
+    painter.rect_stroke(rect, 10.0, egui::Stroke::new(1.0, theme::BORDER2), egui::StrokeKind::Outside);
+
+    // hover guide
+    if let Some(hp) = resp.hover_pos() {
+        if ed.drag.is_none() && rect.x_range().contains(hp.x) {
+            painter.line_segment([egui::pos2(hp.x, rect.top()), egui::pos2(hp.x, rect.bottom())], egui::Stroke::new(1.0, Color32::from_white_alpha(80)));
+            let tag = fmt_time(t_of(hp.x));
+            let g = painter.layout_no_wrap(tag, theme::semibold(11.0), theme::TEXT);
+            let r = egui::Align2::CENTER_BOTTOM.anchor_size(egui::pos2(hp.x, rect.bottom() - 4.0), g.size() + egui::vec2(10.0, 4.0));
+            painter.rect_filled(r, 5.0, theme::scrim(0.85));
+            painter.galley(r.min + egui::vec2(5.0, 2.0), g, theme::TEXT);
+        }
+    }
+    // playhead with a knob in the ruler
+    let px = x_of(ed.playhead);
+    painter.line_segment([egui::pos2(px, rect.top() - 4.0), egui::pos2(px, rect.bottom())], egui::Stroke::new(2.0, Color32::WHITE));
+    painter.circle_filled(egui::pos2(px, rect.top() - 5.0), 5.0, Color32::WHITE);
+
+    // Mouse on the timeline:
+    //   click                      → move the playhead
+    //   drag across the thumbnails → select a region (sets IN/OUT)
+    //   drag the playhead / ruler  → scrub
+    //   drag an amber handle       → adjust it
+    if resp.clicked() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            ed.playhead = t_of(pos.x);
+            ed.playing = false;
+        }
+    }
+    // Double-click inside the selection keeps only that part (Ctrl+Z undoes).
+    if resp.double_clicked() {
+        if let (Some(pos), Some(a), Some(b)) = (resp.interact_pointer_pos(), ed.mark_in, ed.mark_out) {
+            let t = t_of(pos.x);
+            if t >= a.min(b) && t <= a.max(b) && rect.y_range().contains(pos.y) {
+                want.push("keep");
+            }
+        }
+    }
+    if resp.drag_started() {
+        if let Some(origin) = ui.input(|i| i.pointer.press_origin()) {
+            let dist = |m: Option<f64>| m.map(|t| (origin.x - x_of(t)).abs()).unwrap_or(f32::MAX);
+            let (din, dout) = (dist(ed.mark_in), dist(ed.mark_out));
+            let grab = 12.0;
+            let on_playhead = (x_of(ed.playhead) - origin.x).abs() <= 8.0;
+            let on_ruler = origin.y < rect.top();
+            ed.drag = Some(if !on_ruler && din <= grab && din <= dout {
+                Drag::In
+            } else if !on_ruler && dout <= grab {
+                Drag::Out
+            } else if on_playhead || on_ruler {
+                Drag::Playhead
+            } else {
+                Drag::Select { anchor: t_of(origin.x) }
+            });
+            ed.playing = false;
+        }
+    }
+    let min_gap = 1.0 / ed.tl.sources[0].info.fps.max(1.0);
+    if let (Some(d), true, Some(pos)) = (ed.drag, resp.dragged(), resp.interact_pointer_pos()) {
+        let t = t_of(pos.x);
+        match d {
+            Drag::Playhead => ed.playhead = t,
+            // IN can't pass OUT (and vice versa); keep at least one frame between them.
+            Drag::In => {
+                let t = match ed.mark_out {
+                    Some(o) => t.min(o - min_gap).max(0.0),
+                    None => t,
+                };
+                ed.mark_in = Some(t);
+                ed.playhead = t;
+            }
+            Drag::Out => {
+                let t = match ed.mark_in {
+                    Some(i) => t.max(i + min_gap).min(total),
+                    None => t,
+                };
+                ed.mark_out = Some(t);
+                ed.playhead = t;
+            }
+            Drag::Select { anchor } => {
+                ed.mark_in = Some(anchor.min(t));
+                ed.mark_out = Some(anchor.max(t));
+                ed.playhead = t; // preview shows the edge you're dragging
+            }
+        }
+    }
+    if resp.drag_stopped() {
+        // a tiny accidental drag isn't a selection
+        if let (Some(Drag::Select { .. }), Some(a), Some(b)) = (ed.drag, ed.mark_in, ed.mark_out) {
+            if (b - a).abs() < 0.05 {
+                ed.mark_in = None;
+                ed.mark_out = None;
+            }
+        }
+        ed.drag = None;
+    }
+    if let Some(hp) = resp.hover_pos() {
+        let near = |m: Option<f64>| m.is_some_and(|t| (x_of(t) - hp.x).abs() <= 12.0);
+        if hp.y >= rect.top() && (near(ed.mark_in) || near(ed.mark_out)) || matches!(ed.drag, Some(Drag::In | Drag::Out)) {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        }
+    }
+}

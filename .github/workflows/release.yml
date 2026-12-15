@@ -68,6 +68,9 @@ jobs:
         run: |
           Copy-Item target/release/clipr.exe dist/
           Copy-Item README.md dist/
+          # licences of the fonts and icons built into clipr.exe
+          New-Item -ItemType Directory -Force dist/licenses | Out-Null
+          Copy-Item assets/fonts/LICENSE-*.txt dist/licenses/
           @"
           Clipr $env:TAG
           ==============

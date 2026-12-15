@@ -181,6 +181,8 @@ impl Denoiser {
 /// Owns the open devices and the thread that feeds FFmpeg.
 pub struct Feeder {
     sources: Vec<AudioSource>,
+    /// Peak level per source since it was last read (f32 bits), for the UI's meters.
+    pub levels: Arc<Vec<std::sync::atomic::AtomicU32>>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -195,8 +197,10 @@ impl Feeder {
             .map(|(s, o)| (s.buf.clone(), s.rate as f64 / OUT_RATE as f64, o))
             .collect();
         let st = stop.clone();
-        let thread = std::thread::spawn(move || feed(srcs, port, st));
-        Self { sources, stop, thread: Some(thread) }
+        let levels: Arc<Vec<std::sync::atomic::AtomicU32>> = Arc::new((0..sources.len()).map(|_| std::sync::atomic::AtomicU32::new(0)).collect());
+        let lv = levels.clone();
+        let thread = std::thread::spawn(move || feed(srcs, port, st, lv));
+        Self { sources, levels, stop, thread: Some(thread) }
     }
 
     pub fn stop(&mut self) {
@@ -225,7 +229,7 @@ struct Rs {
     denoise: Option<Denoiser>,
 }
 
-fn feed(srcs: Vec<(Arc<Mutex<Captured>>, f64, SourceOpts)>, port: u16, stop: Arc<AtomicBool>) {
+fn feed(srcs: Vec<(Arc<Mutex<Captured>>, f64, SourceOpts)>, port: u16, stop: Arc<AtomicBool>, levels: Arc<Vec<std::sync::atomic::AtomicU32>>) {
     // FFmpeg opens its inputs one by one, so keep retrying for a while.
     let deadline = Instant::now() + Duration::from_secs(15);
     let mut sock = loop {
@@ -320,6 +324,10 @@ fn feed(srcs: Vec<(Arc<Mutex<Captured>>, f64, SourceOpts)>, port: u16, stop: Arc
                     f[1] = (f[1] * r.gain).clamp(-1.0, 1.0);
                 }
             }
+            let peak = out.iter().fold(0.0f32, |m, f| m.max(f[0].abs()).max(f[1].abs()));
+            if let Some(l) = levels.get(per_src.len()) {
+                l.fetch_max(peak.to_bits(), Ordering::Relaxed); // positive f32 bits order like the values
+            }
             per_src.push(out.clone());
         }
         for j in 0..n as usize {
@@ -412,6 +420,7 @@ mod tests {
             ],
             port,
             st,
+            Arc::new(vec![std::sync::atomic::AtomicU32::new(0), std::sync::atomic::AtomicU32::new(0)]),
         ));
         let (mut s, _) = l.accept().unwrap();
         let t0 = Instant::now();

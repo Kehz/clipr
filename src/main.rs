@@ -9,6 +9,7 @@ mod ffmpeg;
 mod preview_audio;
 mod preview_video;
 mod recorder;
+mod theme;
 mod thumbs;
 mod tray;
 mod updater;

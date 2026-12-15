@@ -9,7 +9,7 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-pub const THUMB_H: u32 = 108;
+pub const THUMB_H: u32 = 216;
 
 pub enum State {
     Pending,
@@ -84,6 +84,7 @@ fn cache_paths(path: &Path) -> Option<(PathBuf, PathBuf)> {
     let meta = std::fs::metadata(path).ok()?;
     let mut h = std::collections::hash_map::DefaultHasher::new();
     path.hash(&mut h);
+    THUMB_H.hash(&mut h);
     meta.len().hash(&mut h);
     meta.modified().ok()?.hash(&mut h);
     let dir = dirs::cache_dir()?.join("clipr").join("thumbs");

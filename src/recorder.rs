@@ -81,6 +81,7 @@ struct Inner {
     child: Mutex<Child>,
     stdin: Mutex<Option<ChildStdin>>,
     audio: Mutex<Option<Feeder>>,
+    audio_kinds: Vec<Kind>,
     stderr_tail: Arc<Mutex<Vec<String>>>,
     buf: Mutex<Buffer>,
     reader: Mutex<Option<JoinHandle<()>>>,
@@ -151,6 +152,7 @@ impl Recorder {
                 Kind::Mic => audio::SourceOpts { gain: cfg.mic_volume as f32 / 100.0, denoise: cfg.mic_noise_suppression },
             })
             .collect();
+        let audio_kinds: Vec<Kind> = audio.iter().map(|a| a.kind).collect();
         let feeder = (!audio.is_empty()).then(|| Feeder::start(audio, opts, port));
 
         let inner = Arc::new(Inner {
@@ -161,6 +163,7 @@ impl Recorder {
             child: Mutex::new(child),
             stdin: Mutex::new(stdin),
             audio: Mutex::new(feeder),
+            audio_kinds,
             stderr_tail,
             buf: Mutex::new(Buffer::default()),
             reader: Mutex::new(None),
@@ -182,6 +185,40 @@ impl Recorder {
     #[allow(dead_code)]
     pub fn is_alive(&self) -> bool {
         !self.inner.exited.load(Ordering::Relaxed)
+    }
+
+    /// Bytes of video+audio currently held in memory for the replay buffer.
+    pub fn buffer_bytes(&self) -> u64 {
+        self.inner.buf.lock().unwrap().chunks.iter().map(|c| c.bytes.len() as u64).sum()
+    }
+
+    /// Roughly how many seconds the replay buffer holds (one chunk ≈ one second).
+    pub fn buffered_secs(&self) -> u32 {
+        let n = self.inner.buf.lock().unwrap().chunks.len().saturating_sub(1) as u32;
+        n.min(self.inner.cfg.replay_seconds)
+    }
+
+    /// The newest complete keyframe chunk, playable on its own (for the live preview).
+    pub fn latest_chunk(&self) -> Option<Vec<u8>> {
+        let b = self.inner.buf.lock().unwrap();
+        let n = b.chunks.len();
+        if n < 2 {
+            return None;
+        }
+        let mut out = b.header();
+        out.extend_from_slice(&b.chunks[n - 2].bytes);
+        Some(out)
+    }
+
+    /// Peak level (0..1) of each audio source since the last call: (is_mic, level).
+    pub fn audio_levels(&self) -> Vec<(bool, f32)> {
+        let a = self.inner.audio.lock().unwrap();
+        let Some(f) = a.as_ref() else { return Vec::new() };
+        f.levels
+            .iter()
+            .zip(&self.inner.audio_kinds)
+            .map(|(l, k)| (*k == Kind::Mic, f32::from_bits(l.swap(0, Ordering::Relaxed))))
+            .collect()
     }
 
     pub fn is_manual(&self) -> bool {

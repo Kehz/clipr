@@ -289,6 +289,29 @@ pub fn frame_at(tools: &Tools, file: &Path, t: f64, height: u32) -> Result<image
     Ok(image::load_from_memory_with_format(&out.stdout, image::ImageFormat::Png)?.to_rgba8())
 }
 
+/// Decode the first picture of an in-memory MPEG-TS chunk (the live preview), `width` px wide.
+pub fn frame_from_ts(tools: &Tools, ts: Vec<u8>, width: u32) -> Result<image::RgbaImage> {
+    use std::io::Write;
+    let mut child = tools
+        .ffmpeg()
+        .args(["-f", "mpegts", "-i", "pipe:0", "-an", "-frames:v", "1", "-threads", "2"])
+        .args(["-vf", &format!("scale={width}:-2"), "-f", "image2pipe", "-c:v", "png", "pipe:1"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut stdin = child.stdin.take().ok_or_else(|| anyhow!("no stdin"))?;
+    let writer = std::thread::spawn(move || {
+        let _ = stdin.write_all(&ts); // ffmpeg may close early once it has its frame
+    });
+    let out = child.wait_with_output()?;
+    let _ = writer.join();
+    if out.stdout.is_empty() {
+        return Err(anyhow!("no picture in the buffer yet"));
+    }
+    Ok(image::load_from_memory_with_format(&out.stdout, image::ImageFormat::Png)?.to_rgba8())
+}
+
 /// Escape a path for use inside a single-quoted entry of an ffmpeg concat list.
 pub fn concat_escape(p: &Path) -> String {
     p.to_string_lossy().replace('\\', "/").replace('\'', "'\\''")

@@ -26,6 +26,8 @@ jobs:
           New-Item -ItemType Directory -Force dist/ffmpeg-license | Out-Null
           Copy-Item target/release/clipr.exe dist/
           Copy-Item README.md dist/
+          New-Item -ItemType Directory -Force dist/licenses | Out-Null
+          Copy-Item assets/fonts/LICENSE-*.txt dist/licenses/
           foreach ($f in "ffmpeg.exe","ffprobe.exe","ffmpeg-license/LICENSE") { Set-Content "dist/$f" "placeholder" }
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress | Out-Null }
