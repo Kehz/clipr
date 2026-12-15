@@ -441,12 +441,12 @@ pub fn copy_files_to_clipboard(paths: &[std::path::PathBuf]) -> Result<(), Strin
         // tell Explorer it's a copy, not a cut
         let fmt: Vec<u16> = "Preferred DropEffect".encode_utf16().chain(std::iter::once(0)).collect();
         let id = RegisterClipboardFormatW(fmt.as_ptr());
-        if ok && id != 0 {
-            if let Some(h) = global(&1u32.to_le_bytes()) {
-                if SetClipboardData(id, h).is_null() {
-                    GlobalFree(h);
-                }
-            }
+        if ok
+            && id != 0
+            && let Some(h) = global(&1u32.to_le_bytes())
+            && SetClipboardData(id, h).is_null()
+        {
+            GlobalFree(h);
         }
         CloseClipboard();
         if ok { Ok(()) } else { Err("Couldn't put the clip on the clipboard.".into()) }
