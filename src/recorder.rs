@@ -716,6 +716,7 @@ mod ram_tests {
         let inner = Arc::new(Inner {
             tools: tools.clone(), cfg, encoder: "libx264".into(), events: tx,
             child: Mutex::new(child), stdin: Mutex::new(None), audio: Mutex::new(None),
+            audio_kinds: Vec::new(),
             stderr_tail: Arc::new(Mutex::new(vec![])), buf: Mutex::new(Buffer::default()),
             reader: Mutex::new(None), bytes_in: AtomicU64::new(0),
             track_titles: vec!["Mixed".into(), "System".into(), "Microphone".into()],
