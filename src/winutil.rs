@@ -107,3 +107,128 @@ pub fn find_window(title: &str) -> Option<isize> {
 pub fn find_window(_title: &str) -> Option<isize> {
     None
 }
+
+// ------------------------------------------------------------ single instance
+
+/// Makes sure only one Clipr runs. Returns `false` if another copy is already running; that copy
+/// has then been asked to show its window, and this one should just exit.
+#[cfg(windows)]
+pub fn claim_single_instance() -> bool {
+    use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+    use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
+    let name = wide("Local\\Clipr-show-window");
+    unsafe {
+        let h = CreateEventW(std::ptr::null(), 0, 0, name.as_ptr());
+        if h.is_null() {
+            return true; // can't tell; don't block startup
+        }
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            SetEvent(h);
+            return false;
+        }
+        let _ = SHOW_EVENT.set(h as usize);
+    }
+    true
+}
+
+#[cfg(windows)]
+static SHOW_EVENT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
+/// Calls `f` (on a background thread) whenever a second copy of Clipr is started.
+#[cfg(windows)]
+pub fn on_second_instance(f: impl Fn() + Send + 'static) {
+    use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
+    let Some(&h) = SHOW_EVENT.get() else { return };
+    std::thread::spawn(move || loop {
+        if unsafe { WaitForSingleObject(h as _, INFINITE) } != 0 {
+            return;
+        }
+        f();
+    });
+}
+
+#[cfg(not(windows))]
+pub fn claim_single_instance() -> bool {
+    true
+}
+#[cfg(not(windows))]
+pub fn on_second_instance(_f: impl Fn() + Send + 'static) {}
+
+// ------------------------------------------------------------ start with Windows
+
+#[cfg(windows)]
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+#[cfg(windows)]
+const RUN_VALUE: &str = "Clipr";
+
+#[cfg(windows)]
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// The command Windows runs at sign-in: this exe, started quietly in the tray.
+pub fn autostart_command() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    Some(format!("\"{}\" --tray", exe.display()))
+}
+
+/// What's registered to run at sign-in for Clipr, if anything.
+#[cfg(windows)]
+pub fn autostart_registered() -> Option<String> {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
+    let (key, val) = (wide(RUN_KEY), wide(RUN_VALUE));
+    let mut buf = vec![0u16; 1024];
+    let mut bytes = (buf.len() * 2) as u32;
+    let r = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            val.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr() as *mut _,
+            &mut bytes,
+        )
+    };
+    if r != 0 {
+        return None;
+    }
+    let n = (bytes as usize / 2).min(buf.len());
+    let s = String::from_utf16_lossy(&buf[..n]);
+    Some(s.trim_end_matches('\0').to_string())
+}
+
+/// Turn "start Clipr when I sign in to Windows" on or off (per user, no admin needed).
+#[cfg(windows)]
+pub fn set_autostart(on: bool) -> Result<(), String> {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegDeleteKeyValueW, RegSetKeyValueW};
+    let (key, val) = (wide(RUN_KEY), wide(RUN_VALUE));
+    let r = unsafe {
+        if on {
+            let cmd = wide(&autostart_command().ok_or("can't find Clipr's exe")?);
+            RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                val.as_ptr(),
+                REG_SZ,
+                cmd.as_ptr() as *const _,
+                (cmd.len() * 2) as u32,
+            )
+        } else {
+            match RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), val.as_ptr()) {
+                2 => 0, // ERROR_FILE_NOT_FOUND: already off
+                e => e,
+            }
+        }
+    };
+    if r == 0 { Ok(()) } else { Err(format!("Windows refused to change the startup setting (error {r}).")) }
+}
+
+#[cfg(not(windows))]
+pub fn autostart_registered() -> Option<String> {
+    None
+}
+#[cfg(not(windows))]
+pub fn set_autostart(_on: bool) -> Result<(), String> {
+    Err("Only available on Windows.".into())
+}

@@ -1,0 +1,22 @@
+name: Build check
+
+on:
+  push:
+    branches-ignore: [main]
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release --locked
+      - name: Check the icon is embedded
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Drawing
+          $ico = [System.Drawing.Icon]::ExtractAssociatedIcon("$PWD/target/release/clipr.exe")
+          "exe icon: $($ico.Width)x$($ico.Height)"

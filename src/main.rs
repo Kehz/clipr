@@ -10,15 +10,23 @@ mod preview_audio;
 mod preview_video;
 mod recorder;
 mod thumbs;
+mod tray;
 mod winutil;
 
 fn main() -> eframe::Result {
+    // Only one Clipr at a time: a second launch just brings the running one to the front.
+    if !winutil::claim_single_instance() {
+        return Ok(());
+    }
+    // `--tray` = started at Windows sign-in: run in the background with no window.
+    let start_hidden = std::env::args().any(|a| a == "--tray");
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Clipr")
             .with_inner_size([1100.0, 780.0])
-            .with_min_inner_size([760.0, 560.0]),
+            .with_min_inner_size([760.0, 560.0])
+            .with_icon(std::sync::Arc::new(tray::window_icon())),
         ..Default::default()
     };
-    eframe::run_native("Clipr", options, Box::new(|cc| Ok(Box::new(app::ClipApp::new(cc)))))
+    eframe::run_native("Clipr", options, Box::new(|cc| Ok(Box::new(app::ClipApp::new(cc, start_hidden)))))
 }

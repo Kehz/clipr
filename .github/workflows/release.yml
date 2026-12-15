@@ -39,6 +39,18 @@ jobs:
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item $bin.FullName dist/
           Copy-Item (Join-Path $bin.DirectoryName "ffprobe.exe") dist/
+          # FFmpeg is GPL-licensed: ship its licence and say where the build came from.
+          New-Item -ItemType Directory -Force dist/ffmpeg-license | Out-Null
+          $root = Split-Path $bin.DirectoryName -Parent
+          Get-ChildItem $root -File | Where-Object { $_.Name -match "LICENSE|README" } | Copy-Item -Destination dist/ffmpeg-license/
+          @"
+          ffmpeg.exe and ffprobe.exe are FFmpeg (https://ffmpeg.org), unmodified, from the
+          "release essentials" build by Gyan Doshi: https://www.gyan.dev/ffmpeg/builds/
+          FFmpeg is licensed under the GNU GPL v3; see LICENSE in this folder.
+          Its source code is available from https://ffmpeg.org/download.html and
+          https://github.com/GyanD/codexffmpeg/releases
+          "@ | Out-File -Encoding utf8 dist/ffmpeg-license/ABOUT-FFMPEG.txt
+          Get-ChildItem dist/ffmpeg-license | Select-Object Name, Length
           & dist/ffmpeg.exe -hide_banner -version | Select-Object -First 1
           $gfx = & dist/ffmpeg.exe -hide_banner -h filter=gfxcapture 2>&1 | Out-String
           if ($gfx -match "monitor_idx") { "gfxcapture: available" } else { "::warning::This FFmpeg build has no gfxcapture; Clipr will fall back to Desktop Duplication" }
@@ -54,6 +66,8 @@ jobs:
           1. Unzip this folder anywhere (e.g. Documents\Clipr).
           2. Run clipr.exe. FFmpeg is included next to it, nothing else to install.
           3. Pick your capture/audio/hotkeys in Settings, then Start replay buffer.
+          4. Optional: in Settings, turn on "Start Clipr when I sign in to Windows" so it
+             runs in the system tray all the time.
 
           Windows may show a SmartScreen warning because the exe isn't code-signed:
           click "More info" -> "Run anyway".

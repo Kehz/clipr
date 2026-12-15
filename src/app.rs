@@ -3,6 +3,7 @@ use crate::config::{AudioLayout, CaptureTarget, Config};
 use crate::editor::{self, ExportOpts, SharedExport, SizeMode, Timeline};
 use crate::ffmpeg::{self, Tools};
 use crate::recorder::{Event, Recorder};
+use crate::tray::{Tray, TrayCmd};
 use crate::winutil;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use eframe::egui::{self, Color32, RichText};
@@ -143,10 +144,20 @@ pub struct ClipApp {
     thumbs: crate::thumbs::Thumbs,
     ed: EditorUi,
     ctx: egui::Context,
+    // tray / background
+    tray: Option<Tray>,
+    tray_rx: Receiver<TrayCmd>,
+    /// Frames left in which to keep the window hidden (started with --tray).
+    hide_frames: u8,
+    /// Whether "Start with Windows" is on (read from the registry).
+    autostart: bool,
+    autostart_error: Option<String>,
+    /// Shown once, the first time closing the window sends Clipr to the tray.
+    tray_notice: bool,
 }
 
 impl ClipApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, start_hidden: bool) -> Self {
         let ctx = cc.egui_ctx.clone();
         let cfg = Config::load();
 
@@ -175,6 +186,24 @@ impl ClipApp {
             }));
         }
         let hk_manager = GlobalHotKeyManager::new().ok();
+
+        // Tray icon (+ a second copy of Clipr asking us to show ourselves).
+        let (tray_tx, tray_rx) = unbounded::<TrayCmd>();
+        let tray = Tray::new(tray_tx.clone(), ctx.clone());
+        {
+            let ctx = ctx.clone();
+            winutil::on_second_instance(move || {
+                let _ = tray_tx.send(TrayCmd::Show);
+                ctx.request_repaint();
+            });
+        }
+        // Keep the startup entry pointing at this exe if Clipr was moved/updated.
+        let registered = winutil::autostart_registered();
+        let autostart = registered.is_some();
+        if autostart && registered != winutil::autostart_command() {
+            let _ = winutil::set_autostart(true);
+        }
+        let hide_frames = if start_hidden && tray.is_some() { 3 } else { 0 };
 
         // Find FFmpeg + working encoders in the background (takes a second or two).
         let detect: Detect = Arc::new(Mutex::new(None));
@@ -239,6 +268,12 @@ impl ClipApp {
             },
             cfg,
             ctx,
+            tray,
+            tray_rx,
+            hide_frames,
+            autostart,
+            autostart_error: None,
+            tray_notice: false,
         };
         app.register_hotkeys();
         app.refresh_clips();
@@ -457,12 +492,95 @@ impl ClipApp {
                 }
             }
         }
+        while let Ok(cmd) = self.tray_rx.try_recv() {
+            match cmd {
+                TrayCmd::Show => self.show_window(),
+                TrayCmd::SaveReplay => self.run_action(Action::SaveReplay),
+                TrayCmd::ToggleReplay => self.run_action(Action::ToggleReplay),
+                TrayCmd::ToggleRecord => self.run_action(Action::ToggleRecord),
+                TrayCmd::Quit => self.quit(),
+            }
+        }
+        let (replay, rec, secs) = (self.replay_running(), self.manual_running(), self.cfg.replay_seconds);
+        if let Some(t) = &mut self.tray {
+            t.update(replay, rec, secs);
+        }
         while let Ok(id) = self.hk_rx.try_recv() {
             if self.capturing_hotkey.is_some() {
                 continue;
             }
             if let Some(&(_, a)) = self.hk_registered.iter().find(|(h, _)| h.id() == id) {
                 self.run_action(a);
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- window / tray
+
+    fn show_window(&mut self) {
+        self.hide_frames = 0;
+        self.ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        self.ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        self.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        self.ctx.request_repaint();
+    }
+
+    fn hide_to_tray(&mut self) {
+        // Stop editor playback so nothing keeps decoding in the background.
+        self.ed.playing = false;
+        self.ed.audio = None;
+        self.ed.video = None;
+        self.ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+    }
+
+    /// Quit for real (from the tray menu): finish any recording, remove the tray icon, exit.
+    fn quit(&mut self) {
+        self.shutdown_capture();
+        self.tray = None; // removes the icon now, so no ghost icon is left in the tray
+        std::process::exit(0);
+    }
+
+    fn ui_tray_notice(&mut self, ui: &mut egui::Ui) {
+        if !self.tray_notice {
+            return;
+        }
+        let mut choice = None;
+        egui::Modal::new(egui::Id::unique("tray_notice")).show(ui.ctx(), |ui| {
+            ui.set_width(380.0);
+            ui.heading("Keep Clipr running?");
+            ui.add_space(6.0);
+            ui.label("Clipr can keep running in the system tray when you close the window, so your hotkeys and replay buffer keep working.");
+            ui.add_space(4.0);
+            ui.label(RichText::new("Click the tray icon to open Clipr again, or right-click it to quit. You can change this in Settings.").weak());
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui.button(RichText::new("Keep running in the tray").strong()).clicked() {
+                    choice = Some(true);
+                }
+                if ui.button("Quit Clipr").clicked() {
+                    choice = Some(false);
+                }
+            });
+        });
+        if let Some(keep) = choice {
+            self.tray_notice = false;
+            self.cfg.tray_tip_shown = true;
+            if keep {
+                self.hide_to_tray();
+            } else {
+                self.cfg.close_to_tray = false;
+                self.cfg.save();
+                self.quit();
+            }
+        }
+    }
+
+    fn shutdown_capture(&mut self) {
+        if let Some(r) = self.rec.take() {
+            let manual = r.is_manual();
+            r.shutdown();
+            if manual {
+                std::thread::sleep(Duration::from_secs(2)); // let a manual recording finalize
             }
         }
     }
@@ -615,6 +733,25 @@ impl eframe::App for ClipApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.handle_events();
 
+        // Started at sign-in with --tray: eframe shows the window after its first frame, so keep
+        // hiding it for a few frames.
+        if self.hide_frames > 0 {
+            self.hide_frames -= 1;
+            self.ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.ctx.request_repaint();
+        }
+        // Closing the window keeps Clipr running in the tray (hotkeys keep working).
+        if self.tray.is_some() && self.cfg.close_to_tray && ui.ctx().input(|i| i.viewport().close_requested()) {
+            self.ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if self.cfg.tray_tip_shown {
+                self.hide_to_tray();
+            } else {
+                // First time: explain where Clipr went instead of silently vanishing.
+                self.tray_notice = true;
+            }
+        }
+        self.ui_tray_notice(ui);
+
         egui::Panel::top("top").show(ui, |ui| {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -687,10 +824,7 @@ impl eframe::App for ClipApp {
     }
 
     fn on_exit(&mut self) {
-        if let Some(r) = self.rec.take() {
-            r.shutdown();
-            std::thread::sleep(Duration::from_secs(2)); // let a manual recording finalize
-        }
+        self.shutdown_capture();
     }
 }
 
@@ -1018,8 +1152,32 @@ impl ClipApp {
                             }
                         });
                         ui.end_row();
-                        ui.label("On launch");
-                        ui.checkbox(&mut c.start_replay_on_launch, "Start the replay buffer when Clipr opens");
+                        ui.label("Startup");
+                        ui.vertical(|ui| {
+                            let mut on = self.autostart;
+                            if ui.checkbox(&mut on, "Start Clipr when I sign in to Windows").on_hover_text("Starts quietly in the system tray, with no window.").changed() {
+                                match winutil::set_autostart(on) {
+                                    Ok(()) => {
+                                        self.autostart = on;
+                                        self.autostart_error = None;
+                                    }
+                                    Err(e) => self.autostart_error = Some(e),
+                                }
+                            }
+                            if let Some(e) = &self.autostart_error {
+                                ui.label(RichText::new(e).color(Color32::from_rgb(235, 110, 110)));
+                            }
+                            ui.checkbox(&mut c.start_replay_on_launch, "Start the replay buffer when Clipr opens");
+                            if self.autostart && !c.start_replay_on_launch {
+                                ui.label(RichText::new("Tip: turn this on too, so clips are ready as soon as you sign in.").weak().small());
+                            }
+                        });
+                        ui.end_row();
+                        ui.label("Closing the window");
+                        ui.vertical(|ui| {
+                            ui.add_enabled(self.tray.is_some(), egui::Checkbox::new(&mut c.close_to_tray, "Keep Clipr running in the system tray"));
+                            ui.label(RichText::new("Hotkeys keep working. Right-click the tray icon to quit.").weak().small());
+                        });
                         ui.end_row();
                     });
                 });

@@ -56,6 +56,10 @@ pub struct Config {
 
     pub replay_seconds: u32,
     pub start_replay_on_launch: bool,
+    /// Closing the window hides Clipr to the system tray instead of quitting.
+    pub close_to_tray: bool,
+    /// The "Clipr keeps running in the tray" explanation has been shown.
+    pub tray_tip_shown: bool,
 
     pub hotkey_save_replay: String,
     pub hotkey_toggle_record: String,
@@ -90,6 +94,8 @@ impl Default for Config {
             mic_noise_suppression: true,
             replay_seconds: 30,
             start_replay_on_launch: false,
+            close_to_tray: true,
+            tray_tip_shown: false,
             hotkey_save_replay: "Ctrl+Shift+F10".into(),
             hotkey_toggle_record: "Ctrl+Shift+F9".into(),
             hotkey_toggle_replay: "Ctrl+Shift+F11".into(),
