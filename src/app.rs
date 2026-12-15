@@ -132,6 +132,8 @@ pub struct ClipApp {
     clips: Vec<ClipEntry>,
     /// Clips waiting for the user to confirm deletion.
     pending_delete: Option<Vec<PathBuf>>,
+    /// Which sub-tab of Clips is showing: false = Recordings, true = Edited.
+    clips_edited_view: bool,
     /// When the current manual recording started (for the REC timer).
     rec_started: Option<Instant>,
     /// Log length when the user dismissed the error box (older errors stay hidden).
@@ -200,6 +202,7 @@ impl ClipApp {
             in_devices: audio::list_devices(Kind::Mic),
             clips: Vec::new(),
             pending_delete: None,
+            clips_edited_view: false,
             rec_started: None,
             errors_dismissed: 0,
             thumbs,
@@ -851,6 +854,24 @@ impl ClipApp {
     }
 
     fn ui_clips(&mut self, ui: &mut egui::Ui) {
+        let n_rec = self.clips.iter().filter(|c| !c.edited).count();
+        let n_ed = self.clips.len() - n_rec;
+        // sub-tabs
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            for (edited, label, n) in [(false, "🎥  Recordings", n_rec), (true, "✂  Edited clips", n_ed)] {
+                let b = egui::Button::selectable(self.clips_edited_view == edited, RichText::new(format!("{label}  ({n})")).size(14.0))
+                    .min_size(egui::vec2(150.0, 26.0));
+                if ui.add(b).clicked() && self.clips_edited_view != edited {
+                    self.clips_edited_view = edited;
+                    for c in &mut self.clips {
+                        c.selected = false; // selections belong to the sub-tab they were made in
+                    }
+                }
+            }
+        });
+        ui.add_space(2.0);
+
         ui.horizontal(|ui| {
             if ui.button("⟳ Refresh").clicked() {
                 self.refresh_clips();
@@ -859,16 +880,17 @@ impl ClipApp {
                 let _ = std::fs::create_dir_all(&self.cfg.output_dir);
                 open_path(&self.cfg.output_dir);
             }
-            let sel: Vec<PathBuf> = self.clips.iter().filter(|c| c.selected).map(|c| c.path.clone()).collect();
+            let view = self.clips_edited_view;
+            let sel: Vec<PathBuf> = self.clips.iter().filter(|c| c.selected && c.edited == view).map(|c| c.path.clone()).collect();
             if ui.add_enabled(sel.len() >= 2, egui::Button::new(format!("Merge {} selected in editor", sel.len()))).clicked() {
                 // oldest first feels natural for merging
-                let mut sel = sel;
-                sel.reverse();
-                self.open_in_editor(&sel, false);
+                let mut merge = sel.clone();
+                merge.reverse();
+                self.open_in_editor(&merge, false);
             }
-            let n_sel = self.clips.iter().filter(|c| c.selected).count();
+            let n_sel = sel.len();
             if ui.add_enabled(n_sel > 0, egui::Button::new(format!("🗑 Delete {n_sel} selected"))).clicked() {
-                self.pending_delete = Some(self.clips.iter().filter(|c| c.selected).map(|c| c.path.clone()).collect());
+                self.pending_delete = Some(sel.clone());
             }
             if ui.button("Open other file…").clicked() {
                 if let Some(files) = rfd::FileDialog::new().add_filter("Video", &["mp4", "mkv", "mov", "webm", "ts"]).pick_files() {
@@ -877,38 +899,27 @@ impl ClipApp {
             }
         });
         ui.separator();
-        if self.clips.is_empty() {
-            ui.label(format!("No clips yet in {}", self.cfg.output_dir.display()));
-            return;
-        }
         let mut open: Option<PathBuf> = None;
         let mut delete: Option<PathBuf> = None;
-        let n_rec = self.clips.iter().filter(|c| !c.edited).count();
-        let n_ed = self.clips.len() - n_rec;
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            let thumbs = &self.thumbs;
-            for (edited, title, n) in [(false, "🎥  Recordings", n_rec), (true, "✂  Edited clips", n_ed)] {
-                ui.add_space(6.0);
-                egui::CollapsingHeader::new(RichText::new(format!("{title}  ({n})")).size(16.0).strong())
-                    .id_salt(title)
-                    .default_open(true)
-                    .show(ui, |ui| {
-                        if n == 0 {
-                            ui.label(RichText::new(if edited {
-                                "Nothing yet. Clips you export from the editor show up here."
-                            } else {
-                                "No recordings yet. Start the replay buffer on the Record tab."
-                            }).weak());
-                            return;
-                        }
-                        egui::Grid::new(title).striped(true).num_columns(7).spacing([10.0, 6.0]).show(ui, |ui| {
-                            for c in self.clips.iter_mut().filter(|c| c.edited == edited) {
-                                clip_row(ui, thumbs, c, &mut open, &mut delete);
-                            }
-                        });
-                    });
-            }
-        });
+
+        let edited = self.clips_edited_view;
+        if (if edited { n_ed } else { n_rec }) == 0 {
+            ui.add_space(12.0);
+            ui.label(RichText::new(if edited {
+                "Nothing yet. Clips you export from the editor show up here."
+            } else {
+                "No recordings yet. Start the replay buffer on the Record tab."
+            }).weak());
+        } else {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                let thumbs = &self.thumbs;
+                egui::Grid::new(if edited { "clips_edited" } else { "clips_rec" }).striped(true).num_columns(7).spacing([10.0, 6.0]).show(ui, |ui| {
+                    for c in self.clips.iter_mut().filter(|c| c.edited == edited) {
+                        clip_row(ui, thumbs, c, &mut open, &mut delete);
+                    }
+                });
+            });
+        }
         if let Some(p) = open {
             self.open_in_editor(&[p], false);
         }
