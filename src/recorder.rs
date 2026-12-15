@@ -277,7 +277,7 @@ impl Recorder {
                 if bytes.len() < TS * 50 {
                     return Err(anyhow!("buffer is empty, nothing recorded yet"));
                 }
-                remux(&inner, Input::Bytes(bytes), name.as_deref().unwrap_or("Replay"))
+                remux(&inner, Input::Bytes(bytes), name.as_deref().unwrap_or("Replay"), name.as_deref())
             })();
             report(&inner, r);
         });
@@ -424,7 +424,7 @@ fn report(inner: &Inner, r: Result<PathBuf>) {
 fn finish_manual(inner: &Inner, mut m: ManualRec) -> Result<PathBuf> {
     m.file.flush()?;
     drop(m.file);
-    let r = remux(inner, Input::File(m.path.clone()), m.name.as_deref().unwrap_or("Recording"));
+    let r = remux(inner, Input::File(m.path.clone()), m.name.as_deref().unwrap_or("Recording"), m.name.as_deref());
     let _ = std::fs::remove_file(&m.path);
     r
 }
@@ -435,7 +435,8 @@ enum Input {
 }
 
 /// MPEG-TS → .mp4 by stream copy (no re-encode), restoring the audio track names.
-fn remux(inner: &Inner, input: Input, prefix: &str) -> Result<PathBuf> {
+/// `game` is remembered in the file's "genre" tag, so it survives renaming the clip.
+fn remux(inner: &Inner, input: Input, prefix: &str, game: Option<&str>) -> Result<PathBuf> {
     let name = format!("{prefix}_{}.mp4", chrono::Local::now().format("%Y-%m-%d_%H-%M-%S"));
     let out = inner.cfg.output_dir.join(name);
     let mut cmd = inner.tools.ffmpeg();
@@ -447,6 +448,7 @@ fn remux(inner: &Inner, input: Input, prefix: &str) -> Result<PathBuf> {
     cmd.args(["-map", "0", "-c", "copy", "-movflags", "+faststart"])
         .args(ffmpeg::mp4_tag_args(&inner.encoder))
         .args(title_args(&inner.track_titles))
+        .args(game.map(|g| vec!["-metadata".to_string(), format!("genre={g}")]).unwrap_or_default())
         .arg(&out)
         .stdout(Stdio::null())
         .stderr(Stdio::piped());

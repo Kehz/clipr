@@ -37,6 +37,7 @@ const INTER: &[u8] = include_bytes!("../assets/fonts/Inter.ttf");
 const GROTESK: &[u8] = include_bytes!("../assets/fonts/SpaceGrotesk.ttf");
 const PHOSPHOR: &[u8] = include_bytes!("../assets/fonts/Phosphor.ttf");
 const PHOSPHOR_FILL: &[u8] = include_bytes!("../assets/fonts/PhosphorFill.ttf");
+const PHOSPHOR_BOLD: &[u8] = include_bytes!("../assets/fonts/PhosphorBold.ttf");
 
 pub fn medium(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("medium".into()))
@@ -52,6 +53,10 @@ pub fn regular(size: f32) -> FontId {
 }
 pub fn mono(size: f32) -> FontId {
     FontId::monospace(size)
+}
+/// Bold icon glyphs (navigation rail).
+pub fn icon_bold(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("icon_bold".into()))
 }
 /// Filled icon glyphs (same code points as the outline set).
 pub fn icon_fill(size: f32) -> FontId {
@@ -76,6 +81,10 @@ pub fn install(ctx: &egui::Context) {
         "phosphor_fill".into(),
         Arc::new(FontData::from_static(PHOSPHOR_FILL).tweak(FontTweak { y_offset_factor: 0.12, ..Default::default() })),
     );
+    fonts.font_data.insert(
+        "phosphor_bold".into(),
+        Arc::new(FontData::from_static(PHOSPHOR_BOLD).tweak(FontTweak { y_offset_factor: 0.12, ..Default::default() })),
+    );
     // Every family falls back to egui's default fonts (symbols) and to the icon font.
     let defaults = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
     let with = |first: &str| {
@@ -88,6 +97,7 @@ pub fn install(ctx: &egui::Context) {
     fonts.families.insert(FontFamily::Name("semibold".into()), with("inter_semibold"));
     fonts.families.insert(FontFamily::Name("display".into()), with("grotesk"));
     fonts.families.insert(FontFamily::Name("icon_fill".into()), with("phosphor_fill"));
+    fonts.families.insert(FontFamily::Name("icon_bold".into()), with("phosphor_bold"));
     if let Some(m) = fonts.families.get_mut(&FontFamily::Monospace) {
         m.push("phosphor".into());
     }
@@ -198,6 +208,11 @@ pub mod icon {
     pub const LIST: &str = "\u{e2f0}";
     pub const VIDEO: &str = "\u{e4da}";
     pub const LIGHTNING: &str = "\u{e2de}";
+    pub const PENCIL: &str = "\u{e3b4}";
+    /// Navigation rail (bold / fill sets).
+    pub const NAV_RECORD: &str = "\u{e32e}";
+    pub const NAV_CLIPS: &str = "\u{e8c2}";
+    pub const NAV_SETTINGS: &str = "\u{e272}";
 }
 
 // ------------------------------------------------------------------ building blocks
@@ -295,7 +310,7 @@ fn segmented_with<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(
 pub fn seg_button(ui: &mut Ui, label: &str, on: bool) -> Response {
     let font = if on { semibold(13.5) } else { medium(13.5) };
     let galley = ui.painter().layout_no_wrap(label.to_string(), font, if on { TEXT } else { MUTED });
-    let size = galley.size() + egui::vec2(28.0, 14.0);
+    let size = galley.size() + egui::vec2(24.0, 14.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let fill = if on {
         RAISED

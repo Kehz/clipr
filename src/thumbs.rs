@@ -14,8 +14,8 @@ pub const THUMB_H: u32 = 216;
 pub enum State {
     Pending,
     /// Decoded, waiting to be uploaded as a texture by the UI thread.
-    Ready(egui::ColorImage, f64),
-    Loaded(egui::TextureHandle, f64),
+    Ready(egui::ColorImage, f64, Option<String>),
+    Loaded(egui::TextureHandle, f64, Option<String>),
     Failed,
 }
 
@@ -41,9 +41,9 @@ impl Thumbs {
                     std::thread::sleep(std::time::Duration::from_millis(200));
                 };
                 let state = match tools.and_then(|t| make(&t, &path)) {
-                    Some((img, dur)) => {
+                    Some((img, dur, game)) => {
                         let ci = egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
-                        State::Ready(ci, dur)
+                        State::Ready(ci, dur, game)
                     }
                     None => State::Failed,
                 };
@@ -64,13 +64,21 @@ impl Thumbs {
                 None
             }
             Some(State::Ready(..)) => {
-                let Some(State::Ready(img, dur)) = map.remove(path) else { unreachable!() };
+                let Some(State::Ready(img, dur, game)) = map.remove(path) else { unreachable!() };
                 let tex = ctx.load_texture(format!("clipthumb:{}", path.display()), img, egui::TextureOptions::LINEAR);
-                map.insert(path.to_path_buf(), State::Loaded(tex.clone(), dur));
+                map.insert(path.to_path_buf(), State::Loaded(tex.clone(), dur, game));
                 Some((tex, dur))
             }
-            Some(State::Loaded(t, d)) => Some((t.clone(), *d)),
+            Some(State::Loaded(t, d, _)) => Some((t.clone(), *d)),
             Some(_) => None,
+        }
+    }
+
+    /// The game a clip is from, once its thumbnail has been made (call `get` first).
+    pub fn game(&self, path: &Path) -> Option<String> {
+        match self.map.lock().unwrap().get(path) {
+            Some(State::Ready(_, _, g) | State::Loaded(_, _, g)) => g.clone(),
+            _ => None,
         }
     }
 
@@ -92,13 +100,15 @@ fn cache_paths(path: &Path) -> Option<(PathBuf, PathBuf)> {
     Some((dir.join(format!("{key}.png")), dir.join(format!("{key}.txt"))))
 }
 
-fn make(tools: &Tools, path: &Path) -> Option<(image::RgbaImage, f64)> {
+fn make(tools: &Tools, path: &Path) -> Option<(image::RgbaImage, f64, Option<String>)> {
     let cached = cache_paths(path);
+    // cache .txt: duration on the first line, game on the second
     if let Some((png, txt)) = &cached
-        && let (Ok(img), Ok(d)) = (image::open(png), std::fs::read_to_string(txt))
-        && let Ok(d) = d.trim().parse::<f64>()
+        && let (Ok(img), Ok(t)) = (image::open(png), std::fs::read_to_string(txt))
+        && let Some(Ok(d)) = t.lines().next().map(|l| l.trim().parse::<f64>())
     {
-        return Some((img.to_rgba8(), d));
+        let game = t.lines().nth(1).map(|g| g.trim().to_string()).filter(|g| !g.is_empty());
+        return Some((img.to_rgba8(), d, game));
     }
     let info = ffmpeg::probe(tools, path).ok()?;
     // A third of the way in (max 10 s): the first frame is often a black or static screen.
@@ -109,7 +119,7 @@ fn make(tools: &Tools, path: &Path) -> Option<(image::RgbaImage, f64)> {
             let _ = std::fs::create_dir_all(dir);
         }
         let _ = img.save(&png);
-        let _ = std::fs::write(txt, info.duration.to_string());
+        let _ = std::fs::write(txt, format!("{}\n{}", info.duration, info.game.clone().unwrap_or_default()));
     }
-    Some((img, info.duration))
+    Some((img, info.duration, info.game))
 }

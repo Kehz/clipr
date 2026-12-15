@@ -370,6 +370,94 @@ pub fn file_safe_name(s: &str) -> String {
     out.trim_end_matches(['.', ' ']).to_string()
 }
 
+// ------------------------------------------------------------ clipboard
+
+/// Put files on the clipboard like Explorer's "Copy", so they can be pasted into Discord, a
+/// chat, or a folder.
+#[cfg(windows)]
+pub fn copy_files_to_clipboard(paths: &[std::path::PathBuf]) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::GlobalFree;
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+    };
+    use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+    const CF_HDROP: u32 = 15;
+
+    // DROPFILES header (20 bytes) followed by NUL-separated wide paths and a final NUL.
+    let mut list: Vec<u16> = Vec::new();
+    for p in paths {
+        let abs = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+        // canonicalize gives \\?\C:\..., which some apps don't accept: strip it.
+        let s = abs.to_string_lossy().trim_start_matches(r"\\?\").to_string();
+        list.extend(s.encode_utf16());
+        list.push(0);
+    }
+    list.push(0);
+    let header: [u32; 5] = [20, 0, 0, 0, 1]; // pFiles = 20, pt = (0,0), fNC = 0, fWide = 1
+
+    unsafe fn global(bytes: &[u8]) -> Option<*mut core::ffi::c_void> {
+        unsafe {
+            let h = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
+            if h.is_null() {
+                return None;
+            }
+            let p = GlobalLock(h) as *mut u8;
+            if p.is_null() {
+                GlobalFree(h);
+                return None;
+            }
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+            GlobalUnlock(h);
+            Some(h)
+        }
+    }
+
+    let mut drop: Vec<u8> = header.iter().flat_map(|v| v.to_le_bytes()).collect();
+    drop.extend(list.iter().flat_map(|c| c.to_le_bytes()));
+    unsafe {
+        // the clipboard can be briefly busy with another app
+        let mut opened = false;
+        for _ in 0..10 {
+            if OpenClipboard(std::ptr::null_mut()) != 0 {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        if !opened {
+            return Err("The clipboard is busy. Try again.".into());
+        }
+        EmptyClipboard();
+        let ok = match global(&drop) {
+            Some(h) => {
+                let set = !SetClipboardData(CF_HDROP, h).is_null();
+                if !set {
+                    GlobalFree(h);
+                }
+                set
+            }
+            None => false,
+        };
+        // tell Explorer it's a copy, not a cut
+        let fmt: Vec<u16> = "Preferred DropEffect".encode_utf16().chain(std::iter::once(0)).collect();
+        let id = RegisterClipboardFormatW(fmt.as_ptr());
+        if ok && id != 0 {
+            if let Some(h) = global(&1u32.to_le_bytes()) {
+                if SetClipboardData(id, h).is_null() {
+                    GlobalFree(h);
+                }
+            }
+        }
+        CloseClipboard();
+        if ok { Ok(()) } else { Err("Couldn't put the clip on the clipboard.".into()) }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn copy_files_to_clipboard(_paths: &[std::path::PathBuf]) -> Result<(), String> {
+    Err("Copying files is only supported on Windows.".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

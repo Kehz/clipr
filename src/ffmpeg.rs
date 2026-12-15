@@ -210,6 +210,8 @@ pub struct MediaInfo {
     /// Title of each audio track (may be empty).
     pub audio_tracks: Vec<String>,
     pub size_bytes: u64,
+    /// The game the clip is from (stored in the file's "genre" tag by Clipr).
+    pub game: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -231,6 +233,8 @@ struct ProbeStream {
 struct ProbeFormat {
     duration: Option<String>,
     size: Option<String>,
+    #[serde(default)]
+    tags: std::collections::HashMap<String, String>,
 }
 
 pub fn probe(tools: &Tools, file: &Path) -> Result<MediaInfo> {
@@ -247,6 +251,8 @@ pub fn probe(tools: &Tools, file: &Path) -> Result<MediaInfo> {
     if let Some(f) = p.format {
         info.duration = f.duration.and_then(|d| d.parse().ok()).unwrap_or(0.0);
         info.size_bytes = f.size.and_then(|d| d.parse().ok()).unwrap_or(0);
+        info.game =
+            f.tags.iter().find(|(k, _)| k.eq_ignore_ascii_case("genre")).map(|(_, v)| v.trim().to_string()).filter(|v| !v.is_empty());
     }
     for s in p.streams {
         match s.codec_type.as_deref() {

@@ -186,6 +186,8 @@ pub struct ExportOpts {
     pub audio_kbps: u32,
     /// Stream copy: instant and lossless, but cuts snap to keyframes and no size/scale options.
     pub fast_copy: bool,
+    /// Kept in the exported file's "genre" tag.
+    pub game: Option<String>,
 }
 
 #[derive(Default)]
@@ -223,6 +225,9 @@ pub fn build_export_args(tl: &Timeline, o: &ExportOpts) -> Result<(Vec<String>, 
         a.extend([s("-f"), s("concat"), s("-safe"), s("0"), s("-i")]);
         a.push(list_path.to_string_lossy().into_owned());
         a.extend([s("-map"), s("0"), s("-c"), s("copy"), s("-movflags"), s("+faststart"), s("-metadata"), s("comment=Edited with Clipr")]);
+        if let Some(g) = &o.game {
+            a.extend([s("-metadata"), format!("genre={g}")]);
+        }
         a.extend(crate::recorder::title_args(&tl.audio_tracks()));
         a.push(o.out.to_string_lossy().into_owned());
         return Ok((a, Some((list_path, list))));
@@ -317,6 +322,9 @@ pub fn build_export_args(tl: &Timeline, o: &ExportOpts) -> Result<(Vec<String>, 
         a.extend([s("-c:a"), s("aac"), s("-b:a"), format!("{}k", o.audio_kbps)]);
     }
     a.extend([s("-movflags"), s("+faststart"), s("-metadata"), s("comment=Edited with Clipr")]);
+    if let Some(g) = &o.game {
+        a.extend([s("-metadata"), format!("genre={g}")]);
+    }
     a.push(o.out.to_string_lossy().into_owned());
     Ok((a, None))
 }
@@ -423,6 +431,7 @@ mod tests {
             separate_tracks: false,
             audio_kbps: 128,
             fast_copy: false,
+            game: Some("Test Game".into()),
         };
         let cases = vec![
             base.clone(),

@@ -371,19 +371,15 @@ impl ClipApp {
                         }
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 2.0;
-                            ui.add_space(6.0);
-                            // "Replay · Dec 14, 21:08" → "Replay · 21:08" + "Dec 14 · 0:13 · 50.7 MB"
-                            let title = clip_title(&p);
-                            let (top, date) = match title
-                                .split_once(" · ")
-                                .and_then(|(k, rest)| rest.rsplit_once(", ").map(|(d, t)| (format!("{k} · {t}"), format!("{d} · "))))
-                            {
-                                Some(x) => x,
-                                None => (title, String::new()),
-                            };
-                            ui.add(egui::Label::new(RichText::new(top).font(theme::medium(14.0)).color(theme::TEXT)).truncate());
+                            ui.add_space(2.0);
+                            ui.add(
+                                egui::Label::new(RichText::new(clip_title(&p)).font(theme::semibold(14.0)).color(theme::TEXT)).truncate(),
+                            );
+                            ui.add(
+                                egui::Label::new(RichText::new(clip_subtitle(&self.thumbs, &p)).size(12.0).color(theme::MUTED)).truncate(),
+                            );
                             let dur = thumb.map(|(_, d)| fmt_duration(d) + " · ").unwrap_or_default();
-                            ui.label(RichText::new(format!("{date}{dur}{}", fmt_size(size))).size(12.0).color(theme::MUTED));
+                            ui.label(RichText::new(format!("{dur}{}", fmt_size(size))).size(12.0).color(theme::MUTED));
                         });
                     })
                     .response
@@ -407,19 +403,64 @@ impl ClipApp {
     }
 }
 
-/// "Replay_2026-12-14_20-47-11.mp4" → "Replay · Dec 14, 20:47" (anything else: the file name).
-pub(super) fn clip_title(p: &Path) -> String {
+/// A clip's file name split up: "Deadlock_2026-12-15_01-11-08_edit.mp4" →
+/// name "Deadlock", when 2026-12-15 01:11:08, edited.
+pub(super) struct ClipName {
+    pub name: String,
+    pub when: Option<chrono::NaiveDateTime>,
+    pub edited: bool,
+}
+
+pub(super) fn parse_clip_name(p: &Path) -> ClipName {
     let stem = p.file_stem().unwrap_or_default().to_string_lossy().to_string();
-    let edited = stem.contains("_edit");
-    let base = stem.split("_edit").next().unwrap_or(&stem);
-    let parts: Vec<&str> = base.split('_').collect();
+    let edited = stem.ends_with("_edit");
+    let base = stem.strip_suffix("_edit").unwrap_or(&stem);
+    let parts: Vec<&str> = base.rsplitn(3, '_').collect(); // [time, date, name]
     if parts.len() == 3
         && let (Ok(d), Ok(t)) =
-            (chrono::NaiveDate::parse_from_str(parts[1], "%Y-%m-%d"), chrono::NaiveTime::parse_from_str(parts[2], "%H-%M-%S"))
+            (chrono::NaiveDate::parse_from_str(parts[1], "%Y-%m-%d"), chrono::NaiveTime::parse_from_str(parts[0], "%H-%M-%S"))
     {
-        let kind = parts[0];
-        let s = format!("{kind} · {} {}, {}", d.format("%b"), d.format("%-d"), t.format("%H:%M"));
-        return if edited { format!("{s} (edited)") } else { s };
+        return ClipName { name: parts[2].to_string(), when: Some(d.and_time(t)), edited };
     }
-    stem
+    ClipName { name: base.to_string(), when: None, edited }
+}
+
+/// The clip's name, as shown in big letters ("Deadlock", "Insane flick").
+pub(super) fn clip_title(p: &Path) -> String {
+    parse_clip_name(p).name
+}
+
+/// "Today, 1:11 AM" / "Yesterday, 9:02 PM" / "Dec 12, 8:15 PM" for when the clip was made.
+pub(super) fn clip_when(p: &Path) -> String {
+    let when = parse_clip_name(p).when.or_else(|| {
+        let m = std::fs::metadata(p).and_then(|m| m.modified()).ok()?;
+        Some(chrono::DateTime::<chrono::Local>::from(m).naive_local())
+    });
+    let Some(w) = when else { return String::new() };
+    let today = chrono::Local::now().date_naive();
+    let day = if w.date() == today {
+        "Today".to_string()
+    } else if Some(w.date()) == today.pred_opt() {
+        "Yesterday".to_string()
+    } else {
+        w.format("%b %-d").to_string()
+    };
+    format!("{day}, {}", w.format("%-I:%M %p"))
+}
+
+/// The game a clip is from: the tag Clipr stores in the file, else (older clips) the name the
+/// clip was saved under, unless that's just "Replay"/"Recording".
+pub(super) fn clip_game(thumbs: &crate::thumbs::Thumbs, p: &Path) -> Option<String> {
+    thumbs.game(p).or_else(|| {
+        let n = parse_clip_name(p).name;
+        (!matches!(n.as_str(), "Replay" | "Recording") && parse_clip_name(p).when.is_some()).then_some(n)
+    })
+}
+
+/// Second line under a clip: "Deadlock · Today, 1:11 AM".
+pub(super) fn clip_subtitle(thumbs: &crate::thumbs::Thumbs, p: &Path) -> String {
+    match clip_game(thumbs, p) {
+        Some(g) => format!("{g} · {}", clip_when(p)),
+        None => clip_when(p),
+    }
 }

@@ -13,7 +13,6 @@ impl ClipApp {
             let width = ui.available_width().min(780.0);
             ui.vertical(|ui| {
                 ui.set_max_width(width);
-                ui.label(RichText::new("Settings").font(theme::display(28.0)).color(theme::TEXT));
                 let c = &mut self.cfg;
 
                 section(ui, "General", |ui| {

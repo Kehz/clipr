@@ -195,6 +195,9 @@ pub struct ClipApp {
     capture_monitor: Option<u32>,
     last_monitor_check: Option<Instant>,
     restart_after_stop: bool,
+    /// "Rename clip" dialog: which clip, and the name being typed.
+    renaming: Option<(PathBuf, String)>,
+    rename_error: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -355,6 +358,8 @@ impl ClipApp {
             capture_monitor: None,
             last_monitor_check: None,
             restart_after_stop: false,
+            renaming: None,
+            rename_error: None,
         };
         app.register_hotkeys();
         app.refresh_clips();
@@ -814,26 +819,47 @@ impl ClipApp {
         self.tab = t;
     }
 
-    /// Logo, tabs and the capture status on the right.
-    fn ui_top_bar(&mut self, ui: &mut egui::Ui) {
-        let frame = egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::symmetric(28, 12)).stroke(egui::Stroke::NONE);
-        let resp = egui::Panel::top("top").frame(frame).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                theme::logo(ui, 28.0);
-                ui.add_space(2.0);
-                ui.label(RichText::new("Clipr").font(theme::display(20.0)).color(theme::TEXT));
-                ui.add_space(22.0);
-                // the editor is opened from Clips, so Clips stays highlighted while editing
-                let mut current = if self.tab == Tab::Editor { Tab::Clips } else { self.tab };
-                let before = current;
-                theme::segmented(
-                    ui,
-                    &mut current,
-                    &[(Tab::Record, "Record".into()), (Tab::Clips, "Clips".into()), (Tab::Settings, "Settings".into())],
-                );
-                if current != before {
-                    self.go(current);
+    /// Navigation rail on the left: logo, Record and Clips, Settings at the bottom.
+    fn ui_nav_rail(&mut self, ui: &mut egui::Ui) {
+        let frame = egui::Frame::new().fill(theme::SURFACE).inner_margin(egui::Margin { left: 16, right: 16, top: 18, bottom: 20 });
+        let current = if self.tab == Tab::Editor { Tab::Clips } else { self.tab };
+        let mut go_to: Option<Tab> = None;
+        egui::Panel::left("nav").frame(frame).exact_size(72.0).resizable(false).show(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                theme::logo(ui, 36.0).on_hover_text(format!("Clipr {}", updater::current_version()));
+                ui.add_space(26.0);
+                for (tab, glyph, tip) in [(Tab::Record, icon::NAV_RECORD, "Record"), (Tab::Clips, icon::NAV_CLIPS, "Clips")] {
+                    if nav_button(ui, glyph, theme::icon_bold(23.0), tip, current == tab).clicked() {
+                        go_to = Some(tab);
+                    }
+                    ui.add_space(6.0);
                 }
+            });
+            ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+                if nav_button(ui, icon::NAV_SETTINGS, theme::icon_fill(26.0), "Settings", current == Tab::Settings).clicked() {
+                    go_to = Some(Tab::Settings);
+                }
+            });
+        });
+        if let Some(t) = go_to
+            && (t != current || self.tab == Tab::Editor && t == Tab::Clips)
+        {
+            self.go(t);
+        }
+    }
+
+    /// Page title and the capture status on the right.
+    fn ui_top_bar(&mut self, ui: &mut egui::Ui) {
+        let frame = egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin { left: 28, right: 28, top: 0, bottom: 0 });
+        let resp = egui::Panel::top("top").frame(frame).exact_size(72.0).show(ui, |ui| {
+            ui.horizontal_centered(|ui| {
+                let title = match self.tab {
+                    Tab::Record => "Record",
+                    Tab::Clips => "Clips",
+                    Tab::Editor => "Edit clip",
+                    Tab::Settings => "Settings",
+                };
+                ui.label(RichText::new(title).font(theme::display(22.0)).color(theme::TEXT));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if self.manual_running() {
                         let secs = self.rec_started.map(|t| t.elapsed().as_secs()).unwrap_or(0);
@@ -895,6 +921,7 @@ impl ClipApp {
         let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         let mut edit = false;
         let mut close = false;
+        let mut copy = false;
         egui::Area::new(egui::Id::unique("toast"))
             .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-28.0, -40.0))
             .order(egui::Order::Foreground)
@@ -933,6 +960,17 @@ impl ClipApp {
                             ui.add_space(10.0);
                             if ui
                                 .add(
+                                    egui::Label::new(RichText::new("Copy").font(theme::semibold(13.0)).color(theme::TEXT))
+                                        .sense(egui::Sense::click()),
+                                )
+                                .on_hover_text("Copy to paste into Discord")
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                copy = true;
+                            }
+                            if ui
+                                .add(
                                     egui::Label::new(RichText::new("Edit").font(theme::semibold(13.0)).color(theme::RED_TEXT))
                                         .sense(egui::Sense::click()),
                                 )
@@ -950,6 +988,9 @@ impl ClipApp {
                         });
                     });
             });
+        if copy {
+            self.copy_clips(std::slice::from_ref(&path));
+        }
         if edit {
             self.toast = None;
             self.open_in_editor(&[path], false);
@@ -1009,6 +1050,141 @@ impl ClipApp {
     }
 
     // ---------------------------------------------------------------- clips
+
+    /// Put clips on the clipboard as files (paste into Discord, a chat or a folder).
+    fn copy_clips(&mut self, paths: &[PathBuf]) {
+        match winutil::copy_files_to_clipboard(paths) {
+            Ok(()) => {
+                let total: u64 = paths.iter().filter_map(|p| std::fs::metadata(p).ok()).map(|m| m.len()).sum();
+                let what = if paths.len() == 1 { "Clip".to_string() } else { format!("{} clips", paths.len()) };
+                if total > 10_000_000 {
+                    self.msg(
+                        format!(
+                            "{what} copied ({}). Paste with Ctrl+V. Over Discord's free 10 MB limit: Export → Discord makes a smaller copy.",
+                            fmt_size(total)
+                        ),
+                        false,
+                    );
+                } else {
+                    self.msg(format!("{what} copied ({}). Paste it into Discord or a chat with Ctrl+V.", fmt_size(total)), false);
+                }
+            }
+            Err(e) => self.msg(e, true),
+        }
+    }
+
+    /// Rename a clip on disk, keeping its date/time (and _edit) so it still sorts and shows
+    /// right. Returns the new path.
+    fn rename_clip(&mut self, old: &Path, new_name: &str) -> Result<PathBuf, String> {
+        let new = renamed_path(old, new_name)?;
+        if new == old {
+            return Ok(new);
+        }
+        if new.exists() {
+            return Err("There's already a clip with that name and time.".into());
+        }
+        // the preview may have the file open
+        self.ed.playing = false;
+        self.ed.audio = None;
+        self.ed.video = None;
+        std::fs::rename(old, &new).map_err(|e| format!("Couldn't rename: {e}. Is the clip open in another program?"))?;
+        self.thumbs.forget(old);
+        for s in self.ed.tl.sources.iter_mut().filter(|s| s.file == old) {
+            s.file = new.clone();
+        }
+        if let Some(t) = self.ed.thumb_tex.remove(old) {
+            self.ed.thumb_tex.insert(new.clone(), t);
+        }
+        {
+            let mut m = self.ed.thumbs.lock().unwrap();
+            if let Some(v) = m.remove(old) {
+                m.insert(new.clone(), v);
+            }
+        }
+        if self.last_saved.as_deref() == Some(old) {
+            self.last_saved = Some(new.clone());
+        }
+        if let Some((p, _)) = &mut self.toast
+            && p == old
+        {
+            *p = new.clone();
+        }
+        let was_selected = self.clips.iter().any(|c| c.path == old && c.selected);
+        self.refresh_clips();
+        if was_selected && let Some(c) = self.clips.iter_mut().find(|c| c.path == new) {
+            c.selected = true;
+        }
+        self.msg(format!("Renamed to {}", new.file_name().unwrap_or_default().to_string_lossy()), false);
+        Ok(new)
+    }
+
+    /// The "Rename clip" dialog.
+    fn ui_rename(&mut self, ui: &mut egui::Ui) {
+        let Some((path, mut text)) = self.renaming.clone() else { return };
+        let mut choice: Option<bool> = None;
+        let modal = egui::Modal::new(egui::Id::unique("rename_clip")).show(ui.ctx(), |ui| {
+            ui.set_width(420.0);
+            ui.label(RichText::new("Rename clip").font(theme::display(20.0)).color(theme::TEXT));
+            ui.add_space(6.0);
+            let r = ui
+                .add(egui::TextEdit::singleline(&mut text).desired_width(f32::INFINITY).hint_text("Clip name").font(theme::regular(15.0)));
+            if !r.has_focus() && !r.lost_focus() {
+                r.request_focus();
+            }
+            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                choice = Some(true);
+            }
+            let preview = winutil::file_safe_name(&text);
+            let c = record::parse_clip_name(&path);
+            let stamp = c.when.map(|w| w.format("_%Y-%m-%d_%H-%M-%S").to_string()).unwrap_or_default();
+            ui.label(
+                RichText::new(format!(
+                    "File: {}{stamp}{}.mp4",
+                    if preview.is_empty() { "…" } else { &preview },
+                    if c.edited { "_edit" } else { "" }
+                ))
+                .size(12.0)
+                .color(theme::MUTED),
+            );
+            if let Some(e) = &self.rename_error {
+                ui.label(RichText::new(e).color(theme::RED_TEXT));
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if theme::button(ui, Some(icon::CHECK), "Rename", theme::Kind::Red, !preview.is_empty()).clicked() {
+                    choice = Some(true);
+                }
+                if theme::button(ui, None, "Cancel", theme::Kind::Grey, true).clicked() {
+                    choice = Some(false);
+                }
+            });
+        });
+        if modal.should_close() && choice.is_none() {
+            choice = Some(false);
+        }
+        match choice {
+            Some(true) => match self.rename_clip(&path, &text) {
+                Ok(_) => {
+                    self.renaming = None;
+                    self.rename_error = None;
+                }
+                Err(e) => {
+                    self.rename_error = Some(e);
+                    self.renaming = Some((path, text));
+                }
+            },
+            Some(false) => {
+                self.renaming = None;
+                self.rename_error = None;
+            }
+            None => self.renaming = Some((path, text)),
+        }
+    }
+
+    fn start_rename(&mut self, p: &Path) {
+        self.rename_error = None;
+        self.renaming = Some((p.to_path_buf(), record::clip_title(p)));
+    }
 
     fn refresh_clips(&mut self) {
         let selected: Vec<PathBuf> = self.clips.iter().filter(|c| c.selected).map(|c| c.path.clone()).collect();
@@ -1152,6 +1328,44 @@ fn run_update_check(update: &Arc<Mutex<UpdateState>>, ctx: &egui::Context, manua
     ctx.request_repaint();
 }
 
+/// Where a clip goes when renamed to `new_name`: the date/time (and _edit) are kept so it still
+/// sorts and shows the right date.
+fn renamed_path(old: &Path, new_name: &str) -> Result<PathBuf, String> {
+    let name = winutil::file_safe_name(new_name);
+    if name.is_empty() {
+        return Err("Type a name first.".into());
+    }
+    let parsed = record::parse_clip_name(old);
+    let when = parsed.when.or_else(|| {
+        let m = std::fs::metadata(old).and_then(|m| m.modified()).ok()?;
+        Some(chrono::DateTime::<chrono::Local>::from(m).naive_local())
+    });
+    let stamp = when.map(|w| w.format("_%Y-%m-%d_%H-%M-%S").to_string()).unwrap_or_default();
+    let ext = old.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_else(|| "mp4".into());
+    Ok(old.with_file_name(format!("{name}{stamp}{}.{ext}", if parsed.edited { "_edit" } else { "" })))
+}
+
+/// Icon button in the navigation rail. The current page gets a raised tile and a red marker.
+fn nav_button(ui: &mut egui::Ui, glyph: &str, font: egui::FontId, tip: &str, on: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(44.0, 44.0), egui::Sense::click());
+    let p = ui.painter();
+    if on {
+        p.rect_filled(rect, 10.0, theme::RAISED);
+        // marker on the rail's left edge
+        let x = ui.max_rect().left() - 16.0;
+        p.rect_filled(
+            egui::Rect::from_min_max(egui::pos2(x, rect.top() + 10.0), egui::pos2(x + 3.0, rect.bottom() - 10.0)),
+            2.0,
+            theme::RED,
+        );
+    } else if resp.hovered() {
+        p.rect_filled(rect, 10.0, theme::SURFACE2);
+    }
+    let col = if on || resp.hovered() { Color32::from_rgb(0xF5, 0xF5, 0xF5) } else { theme::MUTED };
+    p.text(rect.center(), egui::Align2::CENTER_CENTER, glyph, font, col);
+    resp.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 fn open_path(p: &Path) {
     #[cfg(windows)]
     let _ = std::process::Command::new("explorer").arg(p).spawn();
@@ -1204,6 +1418,7 @@ impl eframe::App for ClipApp {
         }
         self.ui_tray_notice(ui);
 
+        self.ui_nav_rail(ui);
         self.ui_top_bar(ui);
         self.ui_update_banner(ui);
         self.ui_status_bar(ui);
@@ -1218,6 +1433,7 @@ impl eframe::App for ClipApp {
             });
 
         self.ui_delete_confirm(ui);
+        self.ui_rename(ui);
         self.ui_toast(ui);
 
         if self.cfg != self.saved_cfg {
@@ -1240,5 +1456,23 @@ impl eframe::App for ClipApp {
 
     fn on_exit(&mut self) {
         self.shutdown_capture();
+    }
+}
+
+#[cfg(test)]
+mod naming_tests {
+    use super::*;
+    #[test]
+    fn rename_keeps_date_and_edit() {
+        let p = Path::new("/c/Deadlock_2026-12-15_01-11-08.mp4");
+        assert_eq!(renamed_path(p, "Insane flick").unwrap(), Path::new("/c/Insane flick_2026-12-15_01-11-08.mp4"));
+        let e = Path::new("/c/Edited/Deadlock_2026-12-15_01-11-08_edit.mp4");
+        assert_eq!(renamed_path(e, "Clutch: 1v5?").unwrap(), Path::new("/c/Edited/Clutch 1v5_2026-12-15_01-11-08_edit.mp4"));
+        assert!(renamed_path(p, "  ").is_err());
+        let n = record::parse_clip_name(Path::new("/c/Insane flick_2026-12-15_01-11-08.mp4"));
+        assert_eq!(n.name, "Insane flick");
+        assert!(n.when.is_some() && !n.edited);
+        // names with underscores from other apps still parse
+        assert_eq!(record::parse_clip_name(Path::new("/c/my_clip.mp4")).name, "my_clip");
     }
 }

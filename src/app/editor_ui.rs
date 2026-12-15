@@ -15,6 +15,8 @@ impl ClipApp {
         let mut want: Vec<&str> = Vec::new();
         let mut back = false;
         let mut export_click = false;
+        let mut rename_click = false;
+        let mut copy_result: Option<PathBuf> = None;
 
         // ---------------- header: back, title, undo/redo, export
         let exporting = self.ed.export.lock().unwrap().running;
@@ -30,12 +32,37 @@ impl ClipApp {
                 let title = if srcs.len() == 1 { super::record::clip_title(&srcs[0].file) } else { format!("{} clips merged", srcs.len()) };
                 let names: Vec<String> =
                     srcs.iter().map(|s| s.file.file_name().unwrap_or_default().to_string_lossy().to_string()).collect();
-                ui.label(RichText::new(title).font(theme::display(17.0)).color(theme::TEXT)).on_hover_text(names.join("\n"));
+                ui.horizontal(|ui| {
+                    let single = srcs.len() == 1;
+                    let r = ui.add(
+                        egui::Label::new(RichText::new(title).font(theme::display(17.0)).color(theme::TEXT)).sense(egui::Sense::click()),
+                    );
+                    if single {
+                        if r.on_hover_text("Click to rename").on_hover_cursor(egui::CursorIcon::Text).clicked() {
+                            rename_click = true;
+                        }
+                        if ui
+                            .add(egui::Label::new(RichText::new(icon::PENCIL).size(15.0).color(theme::MUTED)).sense(egui::Sense::click()))
+                            .on_hover_text("Rename this clip")
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            rename_click = true;
+                        }
+                    } else {
+                        r.on_hover_text(names.join("\n"));
+                    }
+                });
                 let i = &srcs[0].info;
                 let tracks = self.ed.tl.audio_tracks().len();
+                let from = if srcs.len() == 1 {
+                    format!("{} · ", super::record::clip_subtitle(&self.thumbs, &srcs[0].file))
+                } else {
+                    String::new()
+                };
                 ui.label(
                     RichText::new(format!(
-                        "{}×{} · {:.0} fps · {} audio track{} · {}",
+                        "{from}{}×{} · {:.0} fps · {} audio track{} · {}",
                         i.width,
                         i.height,
                         i.fps,
@@ -181,7 +208,7 @@ impl ClipApp {
 
         // ---------------- layout: main column + sidebar
         let avail = ui.available_width();
-        let side_w = if avail < 1000.0 { 270.0 } else { SIDE_W };
+        let side_w = if avail < 1000.0 { 290.0 } else { SIDE_W };
         let main_w = avail - side_w - 24.0;
         let mut add_clicked = false;
         let mut piece_action: Option<(usize, i32)> = None;
@@ -508,6 +535,12 @@ impl ClipApp {
                                         if theme::button(ui, Some(icon::FOLDER), "Show", Kind::Grey, true).clicked() {
                                             open_result = Some((p.clone(), true));
                                         }
+                                        if theme::button(ui, Some(icon::COPY), "Copy", Kind::Grey, true)
+                                            .on_hover_text("Copy to paste into Discord")
+                                            .clicked()
+                                        {
+                                            copy_result = Some(p.clone());
+                                        }
                                     });
                                 }
                                 Some(Err(e)) => {
@@ -688,6 +721,13 @@ impl ClipApp {
         if export_click {
             self.start_export_dialog(ui.ctx());
         }
+        if rename_click && let Some(s) = self.ed.tl.sources.first() {
+            let f = s.file.clone();
+            self.start_rename(&f);
+        }
+        if let Some(p) = copy_result {
+            self.copy_clips(&[p]);
+        }
         if add_clicked && let Some(files) = rfd::FileDialog::new().add_filter("Video", &["mp4", "mkv", "mov", "webm", "ts"]).pick_files() {
             self.open_in_editor(&files, true);
         }
@@ -727,6 +767,7 @@ impl ClipApp {
                 separate_tracks: ed.separate_tracks,
                 audio_kbps: self.cfg.audio_bitrate_k.min(160),
                 fast_copy: ed.fast_copy,
+                game: ed.tl.sources[ed.tl.pieces[0].src].info.game.clone(),
             };
             editor::start_export(&tools, &ed.tl, opts, ed.export.clone(), ctx.clone());
         }

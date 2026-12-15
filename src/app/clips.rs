@@ -1,6 +1,6 @@
 //! The Clips tab: a grid of big thumbnails with search, sort, merge and delete.
 
-use super::record::clip_title;
+use super::record::{clip_subtitle, clip_title};
 use super::*;
 use crate::theme::Kind;
 
@@ -14,6 +14,8 @@ struct TileActions {
     toggle: bool,
     show: bool,
     delete: bool,
+    copy: bool,
+    rename: bool,
 }
 
 impl ClipApp {
@@ -28,8 +30,6 @@ impl ClipApp {
         let mut delete = false;
         let mut open_other = false;
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Clips").font(theme::display(28.0)).color(theme::TEXT));
-            ui.add_space(8.0);
             let mut v = self.clips_edited_view;
             if theme::segmented(ui, &mut v, &[(false, format!("Recordings · {n_rec}")), (true, format!("Edited · {n_ed}"))]) {
                 self.clips_edited_view = v;
@@ -99,16 +99,17 @@ impl ClipApp {
                         .fill(theme::SURFACE)
                         .stroke(egui::Stroke::new(1.0, theme::BORDER2))
                         .corner_radius(10)
-                        .inner_margin(egui::Margin::symmetric(10, 0))
+                        .inner_margin(egui::Margin::symmetric(10, 3))
                         .show(ui, |ui| {
                             ui.set_width(sw - 22.0);
-                            ui.set_height(34.0);
                             ui.label(RichText::new(icon::SEARCH).color(theme::MUTED));
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.clip_search)
                                     .hint_text("Search clips")
                                     .frame(egui::Frame::NONE)
-                                    .desired_width(sw - 70.0),
+                                    .desired_width(sw - 70.0)
+                                    .align(egui::Align2::LEFT_CENTER)
+                                    .min_size(egui::vec2(0.0, 28.0)),
                             );
                             if !self.clip_search.is_empty()
                                 && ui
@@ -154,7 +155,7 @@ impl ClipApp {
             theme::empty_state(ui, rect, icon::FILM, line);
         } else {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                let avail = ui.available_width() - 4.0;
+                let avail = ui.available_width() - 14.0; // leave room for the scroll bar
                 let cols = (((avail + GAP) / (TILE_MIN_W + GAP)).floor() as usize).max(1);
                 let w = (avail - GAP * (cols as f32 - 1.0)) / cols as f32;
                 let any_selected = !sel.is_empty();
@@ -204,11 +205,28 @@ impl ClipApp {
                 reveal_path(&p);
             }
             if a.delete {
-                self.pending_delete = Some(vec![p]);
+                self.pending_delete = Some(vec![p.clone()]);
+            }
+            if a.copy {
+                // right-clicking a selected clip copies the whole selection
+                let sel: Vec<PathBuf> = self.clips.iter().filter(|c| c.selected && c.edited == view).map(|c| c.path.clone()).collect();
+                let paths = if self.clips[i].selected && sel.len() > 1 { sel } else { vec![p.clone()] };
+                self.copy_clips(&paths);
+            }
+            if a.rename {
+                self.start_rename(&p);
             }
         }
         if let Some(p) = open {
             self.open_in_editor(&[p], false);
+        }
+        // Ctrl+C copies the selected clips
+        if !sel.is_empty()
+            && self.renaming.is_none()
+            && !ui.ctx().egui_wants_keyboard_input()
+            && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy)))
+        {
+            self.copy_clips(&sel);
         }
         if merge {
             // oldest first feels natural for merging
@@ -313,7 +331,7 @@ fn day_label(t: SystemTime) -> String {
 fn clip_tile(ui: &mut egui::Ui, thumbs: &crate::thumbs::Thumbs, c: &ClipEntry, w: f32, selecting: bool) -> TileActions {
     let mut a = TileActions::default();
     let th = w * 9.0 / 16.0;
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, th + 34.0), egui::Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, th + 52.0), egui::Sense::click());
     let img = egui::Rect::from_min_size(rect.min, egui::vec2(w, th));
     let id = ui.scope_id().with(&c.path);
     let thumb = thumbs.get(ui.ctx(), &c.path);
@@ -397,13 +415,20 @@ fn clip_tile(ui: &mut egui::Ui, thumbs: &crate::thumbs::Thumbs, c: &ClipEntry, w
         ui.painter().rect_stroke(img.expand(3.0), 15.0, egui::Stroke::new(2.0, theme::RED), egui::StrokeKind::Outside);
     }
 
-    // title + size
+    // Twitch-style: clip name, then game · when (size on the right)
     let ty = img.bottom() + 10.0;
+    let elide = |text: String, font: egui::FontId, color: Color32, width: f32| {
+        let mut job = egui::text::LayoutJob::simple_singleline(text, font, color);
+        job.wrap = egui::text::TextWrapping::truncate_at_width(width);
+        ui.painter().layout_job(job)
+    };
     let size_g = ui.painter().layout_no_wrap(fmt_size(c.size), theme::regular(12.0), theme::MUTED);
-    let title_w = w - size_g.size().x - 10.0;
-    let title = ui.painter().layout(clip_title(&c.path), theme::medium(14.0), theme::TEXT, title_w);
+    let title = elide(clip_title(&c.path), theme::semibold(15.0), theme::TEXT, w);
+    let sub = elide(clip_subtitle(thumbs, &c.path), theme::regular(12.5), theme::MUTED, w - size_g.size().x - 12.0);
+    let th2 = title.size().y;
     ui.painter().galley(egui::pos2(img.left(), ty), title, theme::TEXT);
-    ui.painter().galley(egui::pos2(img.right() - size_g.size().x, ty + 2.0), size_g, theme::MUTED);
+    ui.painter().galley(egui::pos2(img.left(), ty + th2 + 3.0), sub, theme::MUTED);
+    ui.painter().galley(egui::pos2(img.right() - size_g.size().x, ty + th2 + 3.0), size_g, theme::MUTED);
 
     // clicks on the tile itself
     let ctrl = ui.input(|i| i.modifiers.command || i.modifiers.shift);
@@ -422,6 +447,14 @@ fn clip_tile(ui: &mut egui::Ui, thumbs: &crate::thumbs::Thumbs, c: &ClipEntry, w
         }
         if ui.button(format!("{}  Play", icon::PLAY)).clicked() {
             a.play = true;
+            ui.close();
+        }
+        if ui.button(format!("{}  Copy (paste into Discord)", icon::COPY)).clicked() {
+            a.copy = true;
+            ui.close();
+        }
+        if ui.button(format!("{}  Rename…", icon::PENCIL)).clicked() {
+            a.rename = true;
             ui.close();
         }
         if ui.button(format!("{}  Show in folder", icon::FOLDER)).clicked() {
