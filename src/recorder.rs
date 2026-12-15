@@ -744,6 +744,10 @@ mod ram_tests {
         let _ = reader.join();
         assert_eq!(saved.len(), 2, "both clips saved");
         println!("chunks held in RAM: {}", inner.buf.lock().unwrap().chunks.len());
+        // live preview: newest keyframe chunk decodes to a picture
+        let ts = rec.latest_chunk().expect("a complete chunk");
+        let img = crate::ffmpeg::frame_from_ts(&tools, ts, 160).expect("live preview frame");
+        println!("live preview frame {}x{}, buffer {} bytes, {} s", img.width(), img.height(), rec.buffer_bytes(), rec.buffered_secs());
         for p in saved {
             let info = crate::ffmpeg::probe(&tools, &p).unwrap();
             let o = std::process::Command::new(&tools.ffprobe)
