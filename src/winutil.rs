@@ -70,15 +70,15 @@ pub fn boost_process(pid: u32) -> String {
         }
         let cpu_ok = SetPriorityClass(h, HIGH_PRIORITY_CLASS) != 0;
         let mut gpu = "normal";
-        let gdi = LoadLibraryA(b"gdi32.dll\0".as_ptr());
-        if !gdi.is_null() {
-            if let Some(f) = GetProcAddress(gdi, b"D3DKMTSetProcessSchedulingPriorityClass\0".as_ptr()) {
-                let f: SetGpuPrio = std::mem::transmute(f);
-                if f(h, 4) == 0 {
-                    gpu = "high";
-                } else if f(h, 3) == 0 {
-                    gpu = "above normal (run Clipr as administrator for high)";
-                }
+        let gdi = LoadLibraryA(c"gdi32.dll".as_ptr() as *const u8);
+        if !gdi.is_null()
+            && let Some(f) = GetProcAddress(gdi, c"D3DKMTSetProcessSchedulingPriorityClass".as_ptr() as *const u8)
+        {
+            let f: SetGpuPrio = std::mem::transmute(f);
+            if f(h, 4) == 0 {
+                gpu = "high";
+            } else if f(h, 3) == 0 {
+                gpu = "above normal (run Clipr as administrator for high)";
             }
         }
         CloseHandle(h);

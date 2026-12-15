@@ -103,11 +103,11 @@ mod imp {
                 })));
             }
             TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
-                let show = match e {
-                    TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } => true,
-                    TrayIconEvent::DoubleClick { button: MouseButton::Left, .. } => true,
-                    _ => false,
-                };
+                let show = matches!(
+                    e,
+                    TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. }
+                        | TrayIconEvent::DoubleClick { button: MouseButton::Left, .. }
+                );
                 if show {
                     let _ = tx.send(TrayCmd::Show);
                     ctx.request_repaint();

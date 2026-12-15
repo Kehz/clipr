@@ -553,7 +553,7 @@ pub(super) mod tests {
         }
         stop.store(true, Ordering::Relaxed);
         h.join().unwrap();
-        let f: Vec<f32> = data.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+        let f: Vec<f32> = data.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
         let frames = f.len() / 6;
         let max_behind = lags.iter().cloned().fold(f64::MIN, f64::max);
         println!("frames {frames} ({:.3} s in 3 s), worst lag behind clock {:.0} ms", frames as f64 / 48_000.0, max_behind * 1000.0);
@@ -657,7 +657,7 @@ mod denoise_tests {
     #[ignore = "needs /tmp/noisy.f32"]
     fn denoiser_on_real_voice() {
         let d = std::fs::read("/tmp/noisy.f32").unwrap();
-        let x: Vec<f32> = d.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+        let x: Vec<f32> = d.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
         let mut frames: Vec<[f32; 2]> = x.iter().map(|v| [*v, *v]).collect();
         let mut dn = Denoiser::new();
         // feed in uneven chunks like the feeder does
