@@ -1,0 +1,129 @@
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CaptureTarget {
+    /// Desktop Duplication (DXGI) via FFmpeg's `ddagrab`. Fast, GPU based, captures one monitor.
+    Monitor,
+    /// GDI capture of a single window by its title (`gdigrab`).
+    Window,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AudioLayout {
+    /// One track: system + mic mixed.
+    Mixed,
+    /// Track 1 = mix (so normal players still play everything), track 2 = system, track 3 = mic.
+    Separate,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    /// Empty = look next to the exe, then on PATH.
+    pub ffmpeg_dir: String,
+    pub output_dir: PathBuf,
+
+    pub target: CaptureTarget,
+    pub monitor_index: u32,
+    pub window_title: String,
+    pub fps: u32,
+    /// 0 = native resolution, otherwise output height (keeps aspect).
+    pub output_height: u32,
+    pub draw_mouse: bool,
+
+    /// Video format to record in.
+    pub codec: crate::ffmpeg::Codec,
+    /// Empty = best encoder for `codec`. Set in Advanced to force one.
+    pub encoder: String,
+    /// Quality (CRF/CQ/QP style number, lower = better). 18-28 is sensible.
+    pub quality: u32,
+
+    pub record_system_audio: bool,
+    /// Empty = default output device.
+    pub system_device: String,
+    pub record_mic: bool,
+    /// Empty = default input device.
+    pub mic_device: String,
+    pub audio_layout: AudioLayout,
+    pub audio_bitrate_k: u32,
+    /// Percent. 100 = unchanged.
+    pub system_volume: u32,
+    /// Percent. 100 = unchanged (up to 400 to boost quiet mics).
+    pub mic_volume: u32,
+    /// RNNoise noise suppression on the microphone.
+    pub mic_noise_suppression: bool,
+
+    pub replay_seconds: u32,
+    pub start_replay_on_launch: bool,
+
+    pub hotkey_save_replay: String,
+    pub hotkey_toggle_record: String,
+    pub hotkey_toggle_replay: String,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        let output_dir = dirs::video_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("Clipr");
+        Self {
+            ffmpeg_dir: String::new(),
+            output_dir,
+            target: CaptureTarget::Monitor,
+            monitor_index: 0,
+            window_title: String::new(),
+            fps: 60,
+            output_height: 0,
+            draw_mouse: true,
+            codec: crate::ffmpeg::Codec::H264,
+            encoder: String::new(),
+            quality: 23,
+            record_system_audio: true,
+            system_device: String::new(),
+            record_mic: false,
+            mic_device: String::new(),
+            audio_layout: AudioLayout::Separate,
+            audio_bitrate_k: 160,
+            system_volume: 100,
+            mic_volume: 100,
+            mic_noise_suppression: true,
+            replay_seconds: 30,
+            start_replay_on_launch: false,
+            hotkey_save_replay: "Ctrl+Shift+F10".into(),
+            hotkey_toggle_record: "Ctrl+Shift+F9".into(),
+            hotkey_toggle_replay: "Ctrl+Shift+F11".into(),
+        }
+    }
+}
+
+impl Config {
+    fn path() -> PathBuf {
+        dirs::config_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("clipr")
+            .join("config.json")
+    }
+
+    pub fn load() -> Self {
+        std::fs::read_to_string(Self::path())
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) {
+        let p = Self::path();
+        if let Some(dir) = p.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(s) = serde_json::to_string_pretty(self) {
+            let _ = std::fs::write(p, s);
+        }
+    }
+
+    /// Where replay-buffer segments live while recording.
+    pub fn temp_dir(&self) -> PathBuf {
+        std::env::temp_dir().join("clipr-buffer")
+    }
+}
