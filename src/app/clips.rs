@@ -449,7 +449,7 @@ fn clip_tile(ui: &mut egui::Ui, thumbs: &crate::thumbs::Thumbs, c: &ClipEntry, w
             a.play = true;
             ui.close();
         }
-        if ui.button(format!("{}  Copy (paste into Discord)", icon::COPY)).clicked() {
+        if ui.button(format!("{}  Copy", icon::COPY)).clicked() {
             a.copy = true;
             ui.close();
         }

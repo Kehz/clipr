@@ -7,6 +7,18 @@ const SIDE_W: f32 = 300.0;
 
 impl ClipApp {
     pub(super) fn ui_editor(&mut self, ui: &mut egui::Ui) {
+        if self.opening.is_some() {
+            // the clip's details are being read in the background
+            let rect = ui.available_rect_before_wrap();
+            ui.scope_builder(egui::UiBuilder::new().max_rect(egui::Rect::from_center_size(rect.center(), egui::vec2(240.0, 80.0))), |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add(egui::Spinner::new().size(28.0).color(theme::MUTED));
+                    ui.add_space(10.0);
+                    ui.label(RichText::new("Opening clip…").size(14.0).color(theme::MUTED));
+                });
+            });
+            return;
+        }
         if self.ed.tl.pieces.is_empty() {
             self.tab = Tab::Clips; // nothing to edit
             return;
@@ -56,7 +68,9 @@ impl ClipApp {
                 let i = &srcs[0].info;
                 let tracks = self.ed.tl.audio_tracks().len();
                 let from = if srcs.len() == 1 {
-                    format!("{} · ", super::record::clip_subtitle(&self.thumbs, &srcs[0].file))
+                    // the tags read when the clip was opened: they don't change when it's renamed
+                    let tags = crate::thumbs::Tags { game: i.game.clone(), source: i.source.clone() };
+                    format!("{} · ", super::record::subtitle_with(Some(tags), &srcs[0].file))
                 } else {
                     String::new()
                 };
@@ -165,8 +179,10 @@ impl ClipApp {
             if ed.last_req != Some(key) {
                 ed.last_req = Some(key);
                 ed.frame_gen += 1;
-                let file = ed.tl.sources[ed.tl.pieces[piece].src].file.clone();
-                let _ = ed.req_tx.send((file, src_t, ed.frame_gen));
+                ed.scrub_req = ed.drag.is_some();
+                let src = &ed.tl.sources[ed.tl.pieces[piece].src];
+                let (w, h) = crate::preview_video::preview_size(src.info.width, src.info.height, ed.preview_h);
+                let _ = ed.req_tx.send((src.file.clone(), src_t, ed.frame_gen, w, h));
             }
         }
         if let Some((g, img)) = ed.frame.lock().unwrap().take()
@@ -178,6 +194,23 @@ impl ClipApp {
                 None => ed.texture = Some(ui.ctx().load_texture("preview", img, egui::TextureOptions::LINEAR)),
             }
         }
+
+        // ---------------- while scrubbing, the nearest timeline thumbnail stands in until the exact frame arrives
+        let scrub_hint = if !ed.playing && ed.scrub_req && ed.shown_gen < ed.frame_gen {
+            ed.tl.locate(ed.playhead.min(total - 0.001)).and_then(|(piece, src_t)| {
+                let src = &ed.tl.sources[ed.tl.pieces[piece].src];
+                let tex = ed.thumb_tex.get(&src.file)?;
+                let [tw, th] = tex.resolution();
+                let aspect = src.info.width.max(1) as f32 / src.info.height.max(1) as f32;
+                let count = ((tw as f32 / (th as f32 * aspect).round().max(1.0)).round() as usize).max(1);
+                let idx = ((src_t / src.info.duration.max(0.001) * count as f64) as usize).min(count - 1);
+                let uv =
+                    egui::Rect::from_min_max(egui::pos2(idx as f32 / count as f32, 0.0), egui::pos2((idx + 1) as f32 / count as f32, 1.0));
+                Some((tex.id(), uv, aspect))
+            })
+        } else {
+            None
+        };
 
         // ---------------- timeline thumbnails: request any missing strips, upload finished ones
         for src in &ed.tl.sources {
@@ -224,7 +257,25 @@ impl ClipApp {
                     let h = (main_w * 9.0 / 16.0).min(max_h);
                     let (rect, _) = ui.allocate_exact_size(egui::vec2(main_w, h), egui::Sense::hover());
                     ui.painter().rect_filled(rect, 14.0, Color32::BLACK);
-                    if let Some(t) = &ed.texture {
+                    // decode at a size that suits the preview on screen: sharper on big windows
+                    let px = rect.height() * ui.ctx().pixels_per_point();
+                    let want_h = if px <= 400.0 {
+                        360
+                    } else if px <= 600.0 {
+                        540
+                    } else {
+                        720
+                    };
+                    if want_h != ed.preview_h {
+                        ed.preview_h = want_h;
+                        ed.last_req = None; // fetch the current frame again at the new size
+                    }
+                    if let Some((tex, uv, aspect)) = scrub_hint {
+                        let s = egui::vec2(aspect, 1.0);
+                        let scale = (rect.height() / s.y).min(rect.width() / s.x);
+                        let r = egui::Rect::from_center_size(rect.center(), s * scale);
+                        ui.painter().image(tex, r, uv, Color32::WHITE);
+                    } else if let Some(t) = &ed.texture {
                         let s = t.resolution_vec2();
                         let scale = (rect.height() / s.y).min(rect.width() / s.x);
                         let r = egui::Rect::from_center_size(rect.center(), s * scale);
@@ -536,7 +587,7 @@ impl ClipApp {
                                             open_result = Some((p.clone(), true));
                                         }
                                         if theme::button(ui, Some(icon::COPY), "Copy", Kind::Grey, true)
-                                            .on_hover_text("Copy to paste into Discord")
+                                            .on_hover_text("Copy the clip")
                                             .clicked()
                                         {
                                             copy_result = Some(p.clone());
@@ -651,7 +702,7 @@ impl ClipApp {
                                     });
                                 }
                             }
-                            ed.video = Some(crate::preview_video::VideoPreview::start(&tools, vsegs, ui.ctx().clone()));
+                            ed.video = Some(crate::preview_video::VideoPreview::start(&tools, vsegs, ed.preview_h, ui.ctx().clone()));
                             match crate::preview_audio::AudioPreview::start(&tools, segs, ed.playhead) {
                                 Ok(a) => ed.audio = Some(a),
                                 Err(e) => self.log.push((Instant::now(), format!("Preview audio unavailable: {e}"), true)),
@@ -768,6 +819,7 @@ impl ClipApp {
                 audio_kbps: self.cfg.audio_bitrate_k.min(160),
                 fast_copy: ed.fast_copy,
                 game: ed.tl.sources[ed.tl.pieces[0].src].info.game.clone(),
+                source: ed.tl.sources[ed.tl.pieces[0].src].info.source.clone(),
             };
             editor::start_export(&tools, &ed.tl, opts, ed.export.clone(), ctx.clone());
         }

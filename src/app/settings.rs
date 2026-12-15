@@ -299,9 +299,12 @@ impl ClipApp {
                         });
                     });
                 });
-                if self.rec.is_some() {
+                if self.manual_running() {
                     ui.add_space(8.0);
-                    ui.label(RichText::new("Capture settings apply the next time the buffer or a recording starts.").color(theme::MUTED));
+                    ui.label(RichText::new("Capture settings apply once the current recording finishes.").color(theme::MUTED));
+                } else if self.replay_running() {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("Changing a capture setting restarts the replay buffer automatically.").color(theme::MUTED));
                 }
                 ui.add_space(16.0);
             });

@@ -13,7 +13,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub const PREVIEW_FPS: f64 = 30.0;
-pub const PREVIEW_H: u32 = 360;
+
+/// Preview picture size for a `src_w`×`src_h` source shown at most `max_h` pixels tall
+/// (never upscaled; even sizes, as FFmpeg's scaler likes).
+pub fn preview_size(src_w: u32, src_h: u32, max_h: u32) -> (u32, u32) {
+    let h = max_h.min(src_h.max(2)) & !1;
+    let w = ((h as f64 * src_w as f64 / src_h.max(1) as f64 / 2.0).round() as u32 * 2).max(2);
+    (w, h.max(2))
+}
 
 /// `len` seconds of `file` from `start`, shown at timeline time `tl_start`; source size `w`×`h`.
 pub struct Seg {
@@ -33,7 +40,8 @@ pub struct VideoPreview {
 }
 
 impl VideoPreview {
-    pub fn start(tools: &Tools, segs: Vec<Seg>, ctx: egui::Context) -> Self {
+    /// `max_h`: decode height, picked from how big the preview is on screen.
+    pub fn start(tools: &Tools, segs: Vec<Seg>, max_h: u32, ctx: egui::Context) -> Self {
         let frames: Frames = Arc::new(Mutex::new(VecDeque::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let (f, st, tools) = (frames.clone(), stop.clone(), tools.clone());
@@ -42,8 +50,7 @@ impl VideoPreview {
                 if st.load(Ordering::Relaxed) {
                     return;
                 }
-                let h = PREVIEW_H.min(seg.src_h.max(2)) & !1;
-                let w = ((h as f64 * seg.src_w as f64 / seg.src_h.max(1) as f64 / 2.0).round() as u32 * 2).max(2);
+                let (w, h) = preview_size(seg.src_w, seg.src_h, max_h);
                 let vf = format!("fps={PREVIEW_FPS},scale={w}:{h},format=rgba");
                 let child = tools
                     .ffmpeg()

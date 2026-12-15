@@ -11,11 +11,19 @@ use std::sync::{Arc, Mutex};
 
 pub const THUMB_H: u32 = 216;
 
+/// The tags Clipr keeps inside a clip (see `ffmpeg::clip_tag_args`).
+#[derive(Clone, Debug, Default)]
+pub struct Tags {
+    pub game: Option<String>,
+    /// "Monitor 1" / "Window".
+    pub source: Option<String>,
+}
+
 pub enum State {
     Pending,
     /// Decoded, waiting to be uploaded as a texture by the UI thread.
-    Ready(egui::ColorImage, f64, Option<String>),
-    Loaded(egui::TextureHandle, f64, Option<String>),
+    Ready(egui::ColorImage, f64, Tags),
+    Loaded(egui::TextureHandle, f64, Tags),
     Failed,
 }
 
@@ -41,9 +49,9 @@ impl Thumbs {
                     std::thread::sleep(std::time::Duration::from_millis(200));
                 };
                 let state = match tools.and_then(|t| make(&t, &path)) {
-                    Some((img, dur, game)) => {
+                    Some((img, dur, tags)) => {
                         let ci = egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
-                        State::Ready(ci, dur, game)
+                        State::Ready(ci, dur, tags)
                     }
                     None => State::Failed,
                 };
@@ -64,9 +72,9 @@ impl Thumbs {
                 None
             }
             Some(State::Ready(..)) => {
-                let Some(State::Ready(img, dur, game)) = map.remove(path) else { unreachable!() };
+                let Some(State::Ready(img, dur, tags)) = map.remove(path) else { unreachable!() };
                 let tex = ctx.load_texture(format!("clipthumb:{}", path.display()), img, egui::TextureOptions::LINEAR);
-                map.insert(path.to_path_buf(), State::Loaded(tex.clone(), dur, game));
+                map.insert(path.to_path_buf(), State::Loaded(tex.clone(), dur, tags));
                 Some((tex, dur))
             }
             Some(State::Loaded(t, d, _)) => Some((t.clone(), *d)),
@@ -74,10 +82,11 @@ impl Thumbs {
         }
     }
 
-    /// The game a clip is from, once its thumbnail has been made (call `get` first).
-    pub fn game(&self, path: &Path) -> Option<String> {
+    /// The tags stored in a clip, once its thumbnail has been made (call `get` first); None
+    /// until then.
+    pub fn tags(&self, path: &Path) -> Option<Tags> {
         match self.map.lock().unwrap().get(path) {
-            Some(State::Ready(_, _, g) | State::Loaded(_, _, g)) => g.clone(),
+            Some(State::Ready(_, _, t) | State::Loaded(_, _, t)) => Some(t.clone()),
             _ => None,
         }
     }
@@ -100,15 +109,15 @@ fn cache_paths(path: &Path) -> Option<(PathBuf, PathBuf)> {
     Some((dir.join(format!("{key}.png")), dir.join(format!("{key}.txt"))))
 }
 
-fn make(tools: &Tools, path: &Path) -> Option<(image::RgbaImage, f64, Option<String>)> {
+fn make(tools: &Tools, path: &Path) -> Option<(image::RgbaImage, f64, Tags)> {
     let cached = cache_paths(path);
-    // cache .txt: duration on the first line, game on the second
+    // cache .txt: duration on the first line, game on the second, capture source on the third
     if let Some((png, txt)) = &cached
         && let (Ok(img), Ok(t)) = (image::open(png), std::fs::read_to_string(txt))
         && let Some(Ok(d)) = t.lines().next().map(|l| l.trim().parse::<f64>())
     {
-        let game = t.lines().nth(1).map(|g| g.trim().to_string()).filter(|g| !g.is_empty());
-        return Some((img.to_rgba8(), d, game));
+        let line = |i: usize| t.lines().nth(i).map(|g| g.trim().to_string()).filter(|g| !g.is_empty());
+        return Some((img.to_rgba8(), d, Tags { game: line(1), source: line(2) }));
     }
     let info = ffmpeg::probe(tools, path).ok()?;
     // A third of the way in (max 10 s): the first frame is often a black or static screen.
@@ -119,7 +128,8 @@ fn make(tools: &Tools, path: &Path) -> Option<(image::RgbaImage, f64, Option<Str
             let _ = std::fs::create_dir_all(dir);
         }
         let _ = img.save(&png);
-        let _ = std::fs::write(txt, format!("{}\n{}", info.duration, info.game.clone().unwrap_or_default()));
+        let (g, s) = (info.game.as_deref().unwrap_or_default(), info.source.as_deref().unwrap_or_default());
+        let _ = std::fs::write(txt, format!("{}\n{g}\n{s}", info.duration));
     }
-    Some((img, info.duration, info.game))
+    Some((img, info.duration, Tags { game: info.game, source: info.source }))
 }

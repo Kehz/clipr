@@ -201,6 +201,21 @@ pub fn mp4_tag_args(encoder: &str) -> Vec<String> {
     }
 }
 
+/// Clipr's own tags, written inside the .mp4 so they stay with the clip when it's renamed or
+/// moved: the game ("genre") and what was captured ("description", e.g. "Monitor 1").
+pub fn clip_tag_args(game: Option<&str>, source: Option<&str>) -> Vec<String> {
+    let mut v = Vec::new();
+    if let Some(g) = game.map(str::trim).filter(|g| !g.is_empty()) {
+        v.push("-metadata".to_string());
+        v.push(format!("genre={g}"));
+    }
+    if let Some(s) = source.map(str::trim).filter(|s| !s.is_empty()) {
+        v.push("-metadata".to_string());
+        v.push(format!("description={s}"));
+    }
+    v
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct MediaInfo {
     pub duration: f64,
@@ -212,6 +227,8 @@ pub struct MediaInfo {
     pub size_bytes: u64,
     /// The game the clip is from (stored in the file's "genre" tag by Clipr).
     pub game: Option<String>,
+    /// What was captured, e.g. "Monitor 1" or "Window" (the file's "description" tag).
+    pub source: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -251,8 +268,11 @@ pub fn probe(tools: &Tools, file: &Path) -> Result<MediaInfo> {
     if let Some(f) = p.format {
         info.duration = f.duration.and_then(|d| d.parse().ok()).unwrap_or(0.0);
         info.size_bytes = f.size.and_then(|d| d.parse().ok()).unwrap_or(0);
-        info.game =
-            f.tags.iter().find(|(k, _)| k.eq_ignore_ascii_case("genre")).map(|(_, v)| v.trim().to_string()).filter(|v| !v.is_empty());
+        let tag = |name: &str| {
+            f.tags.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim().to_string()).filter(|v| !v.is_empty())
+        };
+        info.game = tag("genre");
+        info.source = tag("description");
     }
     for s in p.streams {
         match s.codec_type.as_deref() {
@@ -302,6 +322,27 @@ pub fn frame_at(tools: &Tools, file: &Path, t: f64, height: u32) -> Result<image
         return Err(anyhow!("no frame at {t:.2}s"));
     }
     Ok(image::load_from_memory_with_format(&out.stdout, image::ImageFormat::Png)?.to_rgba8())
+}
+
+/// One exact frame at `t` as raw RGBA, scaled to `w`×`h` (skips PNG encode/decode, so it's much
+/// quicker than `frame_at`; used for scrubbing in the editor).
+pub fn frame_rgba(tools: &Tools, file: &Path, t: f64, w: u32, h: u32) -> Result<image::RgbaImage> {
+    let out = tools
+        .ffmpeg()
+        .args(["-ss", &format!("{:.3}", t.max(0.0))])
+        .arg("-i")
+        .arg(file)
+        .args(["-an", "-sn", "-frames:v", "1", "-vf", &format!("scale={w}:{h},format=rgba"), "-f", "rawvideo", "-"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()?;
+    let need = (w * h * 4) as usize;
+    if out.stdout.len() < need {
+        return Err(anyhow!("no frame at {t:.2}s"));
+    }
+    let mut buf = out.stdout;
+    buf.truncate(need);
+    image::RgbaImage::from_raw(w, h, buf).ok_or_else(|| anyhow!("bad frame size"))
 }
 
 /// Decode the first picture of an in-memory MPEG-TS chunk (the live preview), `width` px wide.

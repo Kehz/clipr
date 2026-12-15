@@ -52,6 +52,18 @@ pub fn beep() {
     }
 }
 
+/// The "clip saved" sound (assets/clip-saved.wav, baked into the exe). Plays without blocking.
+pub fn clip_saved_sound() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
+        static WAV: &[u8] = include_bytes!("../assets/clip-saved.wav");
+        unsafe {
+            PlaySoundW(WAV.as_ptr() as *const u16, std::ptr::null_mut(), SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+        }
+    }
+}
+
 /// Give the capture process high CPU and GPU scheduling priority so a game maxing out the GPU
 /// can't starve screen capture (same trick OBS uses). Returns a short status for the log.
 #[cfg(windows)]

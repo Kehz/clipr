@@ -196,7 +196,7 @@ impl ClipApp {
             ui.label(RichText::new("Replay length").color(theme::MUTED));
             ui.add(egui::Slider::new(&mut self.cfg.replay_seconds, 5..=600).suffix(" s"));
             if self.replay_running() {
-                ui.label(RichText::new("applies when the buffer restarts").size(12.0).color(theme::MUTED));
+                ui.label(RichText::new("changing it restarts the buffer").size(12.0).color(theme::MUTED));
             }
         });
 
@@ -448,18 +448,27 @@ pub(super) fn clip_when(p: &Path) -> String {
     format!("{day}, {}", w.format("%-I:%M %p"))
 }
 
-/// The game a clip is from: the tag Clipr stores in the file, else (older clips) the name the
-/// clip was saved under, unless that's just "Replay"/"Recording".
-pub(super) fn clip_game(thumbs: &crate::thumbs::Thumbs, p: &Path) -> Option<String> {
-    thumbs.game(p).or_else(|| {
+/// What a clip shows next to its date: the game stored in the file, else what was captured
+/// ("Monitor 1"). Both live inside the file, so renaming the clip doesn't change them. Only
+/// older clips with no tags at all fall back to the name they were saved under (unless that's
+/// just "Replay"/"Recording"). None while the tags are still being read.
+pub(super) fn clip_origin(tags: Option<crate::thumbs::Tags>, p: &Path) -> Option<String> {
+    let t = tags?;
+    t.game.clone().or(t.source.clone()).or_else(|| {
         let n = parse_clip_name(p).name;
         (!matches!(n.as_str(), "Replay" | "Recording") && parse_clip_name(p).when.is_some()).then_some(n)
     })
 }
 
-/// Second line under a clip: "Deadlock · Today, 1:11 AM".
+/// Second line under a clip: "Deadlock · Today, 1:11 AM", or "Monitor 1 · Today, 1:11 AM" for
+/// a screen recording with no game in front.
 pub(super) fn clip_subtitle(thumbs: &crate::thumbs::Thumbs, p: &Path) -> String {
-    match clip_game(thumbs, p) {
+    subtitle_with(thumbs.tags(p), p)
+}
+
+/// `clip_subtitle` with the clip's tags already known (e.g. read when it was opened).
+pub(super) fn subtitle_with(tags: Option<crate::thumbs::Tags>, p: &Path) -> String {
+    match clip_origin(tags, p) {
         Some(g) => format!("{g} · {}", clip_when(p)),
         None => clip_when(p),
     }

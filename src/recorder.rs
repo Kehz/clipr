@@ -50,6 +50,8 @@ struct ManualRec {
     path: PathBuf,
     /// Starts the final file name ("Recording" if None).
     name: Option<String>,
+    /// The game, kept in the file's tags.
+    game: Option<String>,
     file: std::io::BufWriter<std::fs::File>,
 }
 
@@ -257,8 +259,8 @@ impl Recorder {
     }
 
     /// Save the last `replay_seconds` as an .mp4 (runs in the background). `name` (e.g. the
-    /// game) starts the file name instead of "Replay".
-    pub fn save_replay(&self, name: Option<String>) {
+    /// game) starts the file name instead of "Replay"; `game` is kept in the file's tags.
+    pub fn save_replay(&self, name: Option<String>, game: Option<String>) {
         let inner = self.inner.clone();
         std::thread::spawn(move || {
             // Let the encoder catch up so the clip includes the moment the hotkey was pressed.
@@ -277,14 +279,14 @@ impl Recorder {
                 if bytes.len() < TS * 50 {
                     return Err(anyhow!("buffer is empty, nothing recorded yet"));
                 }
-                remux(&inner, Input::Bytes(bytes), name.as_deref().unwrap_or("Replay"), name.as_deref())
+                remux(&inner, Input::Bytes(bytes), name.as_deref().unwrap_or("Replay"), game.as_deref())
             })();
             report(&inner, r);
         });
     }
 
     /// Start writing the stream to a file (from the current keyframe chunk on).
-    pub fn begin_manual(&self, name: Option<String>) {
+    pub fn begin_manual(&self, name: Option<String>, game: Option<String>) {
         let r = (|| -> Result<()> {
             let dir = self.inner.cfg.temp_dir();
             std::fs::create_dir_all(&dir)?;
@@ -295,7 +297,7 @@ impl Recorder {
             if let Some(c) = b.chunks.back() {
                 file.write_all(&c.bytes)?;
             }
-            b.manual = Some(ManualRec { path, file, name });
+            b.manual = Some(ManualRec { path, file, name, game });
             Ok(())
         })();
         let _ = self.inner.events.send(match r {
@@ -424,7 +426,7 @@ fn report(inner: &Inner, r: Result<PathBuf>) {
 fn finish_manual(inner: &Inner, mut m: ManualRec) -> Result<PathBuf> {
     m.file.flush()?;
     drop(m.file);
-    let r = remux(inner, Input::File(m.path.clone()), m.name.as_deref().unwrap_or("Recording"), m.name.as_deref());
+    let r = remux(inner, Input::File(m.path.clone()), m.name.as_deref().unwrap_or("Recording"), m.game.as_deref());
     let _ = std::fs::remove_file(&m.path);
     r
 }
@@ -435,7 +437,7 @@ enum Input {
 }
 
 /// MPEG-TS → .mp4 by stream copy (no re-encode), restoring the audio track names.
-/// `game` is remembered in the file's "genre" tag, so it survives renaming the clip.
+/// The game and what was captured go in the file's tags, so they survive renaming the clip.
 fn remux(inner: &Inner, input: Input, prefix: &str, game: Option<&str>) -> Result<PathBuf> {
     let name = format!("{prefix}_{}.mp4", chrono::Local::now().format("%Y-%m-%d_%H-%M-%S"));
     let out = inner.cfg.output_dir.join(name);
@@ -448,7 +450,7 @@ fn remux(inner: &Inner, input: Input, prefix: &str, game: Option<&str>) -> Resul
     cmd.args(["-map", "0", "-c", "copy", "-movflags", "+faststart"])
         .args(ffmpeg::mp4_tag_args(&inner.encoder))
         .args(title_args(&inner.track_titles))
-        .args(game.map(|g| vec!["-metadata".to_string(), format!("genre={g}")]).unwrap_or_default())
+        .args(ffmpeg::clip_tag_args(game, Some(&capture_label(&inner.cfg))))
         .arg(&out)
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
@@ -470,6 +472,14 @@ fn remux(inner: &Inner, input: Input, prefix: &str, game: Option<&str>) -> Resul
         return Err(anyhow!("{}", String::from_utf8_lossy(&o.stderr).trim()));
     }
     Ok(out)
+}
+
+/// What a clip captured, kept in its tags: "Monitor 2" for a whole screen, "Window" for one app.
+pub fn capture_label(cfg: &Config) -> String {
+    match cfg.target {
+        CaptureTarget::Monitor => format!("Monitor {}", cfg.monitor_index + 1),
+        CaptureTarget::Window => "Window".to_string(),
+    }
 }
 
 /// Which FFmpeg screen-capture source to use.
@@ -771,10 +781,10 @@ mod ram_tests {
         let reader = std::thread::spawn(move || read_stream(&i2, stdout));
         let rec = Recorder { inner: inner.clone() };
         std::thread::sleep(Duration::from_secs(2));
-        rec.begin_manual(None);
+        rec.begin_manual(None, None);
         assert!(rec.is_manual());
         std::thread::sleep(Duration::from_secs(4)); // t = 6 s
-        rec.save_replay(Some("Test Game".into()));
+        rec.save_replay(Some("Test Game".into()), Some("Test Game".into()));
         rec.end_manual();
         let mut saved = vec![];
         let deadline = Instant::now() + Duration::from_secs(15);

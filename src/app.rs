@@ -21,6 +21,9 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
+/// How long the fade between tabs takes.
+const TAB_FADE_SECS: f32 = 0.18;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Record,
@@ -103,12 +106,17 @@ struct EditorUi {
     playing: bool,
     last_tick: Instant,
     // preview
-    req_tx: Sender<(PathBuf, f64, u64)>,
+    req_tx: Sender<FrameReq>,
     frame: Arc<Mutex<Option<(u64, egui::ColorImage)>>>,
     texture: Option<egui::TextureHandle>,
     frame_gen: u64,
     shown_gen: u64,
     last_req: Option<(usize, f64)>,
+    /// Decode height for the preview, picked from its size on screen (360 / 540 / 720).
+    preview_h: u32,
+    /// The last frame request was made while dragging on the timeline: until the exact frame
+    /// arrives, show the nearest timeline thumbnail so scrubbing feels instant.
+    scrub_req: bool,
     // timeline thumbnails (per source file), filled by background threads
     thumbs: Arc<Mutex<std::collections::HashMap<PathBuf, Option<egui::ColorImage>>>>,
     thumb_tex: std::collections::HashMap<PathBuf, egui::TextureHandle>,
@@ -195,10 +203,25 @@ pub struct ClipApp {
     capture_monitor: Option<u32>,
     last_monitor_check: Option<Instant>,
     restart_after_stop: bool,
+    /// The settings the running capture was started with, to spot changes that need a restart.
+    rec_cfg: Option<Config>,
+    /// When a setting last changed, so the buffer restarts only once the user stops fiddling.
+    settings_changed_at: Option<Instant>,
     /// "Rename clip" dialog: which clip, and the name being typed.
     renaming: Option<(PathBuf, String)>,
     rename_error: Option<String>,
+    /// Clips being probed in the background before the editor opens them (and whether they're
+    /// added to the current timeline).
+    opening: Option<(Receiver<OpenResult>, bool)>,
+    /// The tab shown last frame and when the tab last changed (for the fade between tabs).
+    shown_tab: Tab,
+    tab_changed: Option<Instant>,
 }
+
+type OpenResult = Vec<(PathBuf, Result<ffmpeg::MediaInfo, String>)>;
+
+/// A request for one exact editor preview frame: file, time in it, generation, picture size.
+type FrameReq = (PathBuf, f64, u64, u32, u32);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SortBy {
@@ -324,6 +347,8 @@ impl ClipApp {
                 frame_gen: 0,
                 shown_gen: 0,
                 last_req: None,
+                preview_h: 360,
+                scrub_req: false,
                 thumbs: Arc::new(Mutex::new(std::collections::HashMap::new())),
                 thumb_tex: std::collections::HashMap::new(),
                 drag: None,
@@ -358,8 +383,13 @@ impl ClipApp {
             capture_monitor: None,
             last_monitor_check: None,
             restart_after_stop: false,
+            rec_cfg: None,
+            settings_changed_at: None,
             renaming: None,
             rename_error: None,
+            opening: None,
+            shown_tab: Tab::Record,
+            tab_changed: None,
         };
         app.register_hotkeys();
         app.refresh_clips();
@@ -505,6 +535,7 @@ impl ClipApp {
         match Recorder::start(tools, cfg, encoder.clone(), self.events_tx.clone()) {
             Ok(r) => {
                 self.rec = Some(r);
+                self.rec_cfg = Some(self.cfg.clone());
                 self.capture_monitor = Some(monitor);
                 self.msg(format!("Capture started ({encoder})."), false);
                 true
@@ -532,7 +563,8 @@ impl ClipApp {
     fn save_replay(&mut self) {
         match &self.rec {
             Some(r) if !self.auto_stop => {
-                r.save_replay(self.clip_name());
+                let (name, game) = self.clip_name();
+                r.save_replay(name, game);
                 self.msg("Saving replay…", false);
             }
             _ => self.msg("Replay buffer is off; turn it on first.", true),
@@ -559,19 +591,24 @@ impl ClipApp {
                     return;
                 }
             }
-            let name = self.clip_name();
-            self.rec.as_ref().unwrap().begin_manual(name);
+            let (name, game) = self.clip_name();
+            self.rec.as_ref().unwrap().begin_manual(name, game);
             self.rec_started = Some(Instant::now());
             winutil::beep();
         }
     }
 
-    /// The game's name for the clip's file name (when that setting is on and a game is in front).
-    fn clip_name(&self) -> Option<String> {
-        if !self.cfg.name_clips_after_game {
-            return None;
+    /// The game being recorded: (start of the file name, when that setting is on; the game's
+    /// name, always kept in the clip's tags so it survives renaming). The game is the captured
+    /// window in window mode, else whatever is in front.
+    fn clip_name(&self) -> (Option<String>, Option<String>) {
+        let game = match self.cfg.target {
+            CaptureTarget::Window => Some(self.cfg.window_title.trim().to_string()),
+            CaptureTarget::Monitor => winutil::foreground_app().map(|a| a.name.trim().to_string()),
         }
-        winutil::foreground_app().map(|a| winutil::file_safe_name(&a.name)).filter(|n| !n.is_empty())
+        .filter(|g| !g.is_empty());
+        let name = game.as_deref().filter(|_| self.cfg.name_clips_after_game).map(winutil::file_safe_name).filter(|n| !n.is_empty());
+        (name, game)
     }
 
     /// Auto monitor: if a fullscreen game is on a different monitor than the one being captured,
@@ -592,6 +629,29 @@ impl ClipApp {
         }
     }
 
+    /// When a setting the capture depends on changes while the replay buffer runs, restart the
+    /// buffer so it applies right away. Waits until the user has stopped changing things (no
+    /// restart per slider step or typed letter), and never cuts off a manual recording: in that
+    /// case the restart happens once the recording ends.
+    fn auto_restart_buffer(&mut self) {
+        if !self.replay_running() || self.manual_running() || self.stopping.is_some() || self.restart_after_stop {
+            return;
+        }
+        let Some(started_with) = &self.rec_cfg else { return };
+        if capture_settings(started_with) == capture_settings(&self.cfg) {
+            return;
+        }
+        let quiet_for = self.settings_changed_at.map_or(Duration::MAX, |t| t.elapsed());
+        let settle = Duration::from_millis(1200);
+        if quiet_for < settle || self.ctx.input(|i| i.pointer.any_down()) {
+            self.ctx.request_repaint_after(Duration::from_millis(250));
+            return;
+        }
+        self.msg("Settings changed: restarting the replay buffer to apply them.", false);
+        self.stop_capture();
+        self.restart_after_stop = true;
+    }
+
     fn stop_capture(&mut self) {
         if let Some(r) = self.rec.take() {
             r.shutdown();
@@ -608,7 +668,7 @@ impl ClipApp {
                 Event::Info(s) => self.msg(s, false),
                 Event::Error(s) => self.msg(s, true),
                 Event::ClipSaved(p) => {
-                    winutil::beep();
+                    winutil::clip_saved_sound();
                     self.msg(format!("Saved {}", p.display()), false);
                     self.toast = Some((p.clone(), Instant::now()));
                     self.last_saved = Some(p);
@@ -963,7 +1023,7 @@ impl ClipApp {
                                     egui::Label::new(RichText::new("Copy").font(theme::semibold(13.0)).color(theme::TEXT))
                                         .sense(egui::Sense::click()),
                                 )
-                                .on_hover_text("Copy to paste into Discord")
+                                .on_hover_text("Copy the clip")
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .clicked()
                             {
@@ -1051,23 +1111,13 @@ impl ClipApp {
 
     // ---------------------------------------------------------------- clips
 
-    /// Put clips on the clipboard as files (paste into Discord, a chat or a folder).
+    /// Put clips on the clipboard as files.
     fn copy_clips(&mut self, paths: &[PathBuf]) {
         match winutil::copy_files_to_clipboard(paths) {
             Ok(()) => {
                 let total: u64 = paths.iter().filter_map(|p| std::fs::metadata(p).ok()).map(|m| m.len()).sum();
                 let what = if paths.len() == 1 { "Clip".to_string() } else { format!("{} clips", paths.len()) };
-                if total > 10_000_000 {
-                    self.msg(
-                        format!(
-                            "{what} copied ({}). Paste with Ctrl+V. Over Discord's free 10 MB limit: Export → Discord makes a smaller copy.",
-                            fmt_size(total)
-                        ),
-                        false,
-                    );
-                } else {
-                    self.msg(format!("{what} copied ({}). Paste it into Discord or a chat with Ctrl+V.", fmt_size(total)), false);
-                }
+                self.msg(format!("{what} copied ({}).", fmt_size(total)), false);
             }
             Err(e) => self.msg(e, true),
         }
@@ -1225,14 +1275,45 @@ impl ClipApp {
             self.tab = Tab::Editor; // same clip(s) as before: keep the edits in progress
             return;
         }
+        // Reading the clips' details takes a moment: do it off the UI thread so the window never
+        // hitches, and show a loading state in the editor meanwhile.
+        let (tx, rx) = unbounded::<OpenResult>();
+        let (files, ctx) = (files.to_vec(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let res = files.into_iter().map(|f| {
+                let info = ffmpeg::probe(&tools, &f).map_err(|e| format!("{e:#}"));
+                (f, info)
+            });
+            let _ = tx.send(res.collect());
+            ctx.request_repaint();
+        });
+        self.ed.playing = false;
+        self.ed.audio = None;
+        self.ed.video = None;
+        self.opening = Some((rx, append));
+        self.tab = Tab::Editor;
+    }
+
+    /// Finish opening clips once their details have been read in the background.
+    fn poll_opening(&mut self) {
+        let Some((rx, append)) = &self.opening else { return };
+        let append = *append;
+        let res = match rx.try_recv() {
+            Ok(r) => r,
+            Err(crossbeam_channel::TryRecvError::Empty) => return,
+            Err(_) => Vec::new(),
+        };
+        self.opening = None;
         if !append {
             self.ed.tl = Timeline::default();
             self.ed.playhead = 0.0;
             self.ed.mark_in = None;
             self.ed.mark_out = None;
+            self.ed.texture = None;
         }
-        for f in files {
-            if let Err(e) = self.ed.tl.add_source(&tools, f) {
+        for (f, info) in res {
+            let r = info.map_err(anyhow::Error::msg).and_then(|i| self.ed.tl.add_probed(&f, i));
+            if let Err(e) = r {
                 self.msg(format!("{e:#}"), true);
             }
         }
@@ -1241,7 +1322,6 @@ impl ClipApp {
         // keep System/Mic as separate tracks on export by default, so they stay editable
         self.ed.separate_tracks = self.ed.tl.audio_tracks().len() > 1;
         self.ed.last_req = None;
-        self.tab = Tab::Editor;
     }
 }
 
@@ -1261,8 +1341,8 @@ fn spawn_detect(cfg: &Config, detect: Detect, ctx: egui::Context) {
 type FrameSlot = Arc<Mutex<Option<(u64, egui::ColorImage)>>>;
 
 /// Decodes preview frames off the UI thread; only the newest request matters.
-fn spawn_preview_worker(detect: Detect, ctx: egui::Context) -> (Sender<(PathBuf, f64, u64)>, FrameSlot) {
-    let (tx, rx) = unbounded::<(PathBuf, f64, u64)>();
+fn spawn_preview_worker(detect: Detect, ctx: egui::Context) -> (Sender<FrameReq>, FrameSlot) {
+    let (tx, rx) = unbounded::<FrameReq>();
     let slot: FrameSlot = Arc::new(Mutex::new(None));
     let out = slot.clone();
     std::thread::spawn(move || {
@@ -1274,10 +1354,11 @@ fn spawn_preview_worker(detect: Detect, ctx: egui::Context) -> (Sender<(PathBuf,
                 Some(Ok((t, _))) => t,
                 _ => continue,
             };
-            if let Ok(img) = ffmpeg::frame_at(&tools, &req.0, req.1, 360) {
+            let (file, t, generation, w, h) = req;
+            if let Ok(img) = ffmpeg::frame_rgba(&tools, &file, t, w, h) {
                 let size = [img.width() as usize, img.height() as usize];
                 let ci = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
-                *out.lock().unwrap() = Some((req.2, ci));
+                *out.lock().unwrap() = Some((generation, ci));
                 ctx.request_repaint();
             }
         }
@@ -1423,13 +1504,37 @@ impl eframe::App for ClipApp {
         self.ui_update_banner(ui);
         self.ui_status_bar(ui);
 
+        self.poll_opening();
+        // Fade (and nudge up) the page content for a moment whenever the tab changes.
+        if self.tab != self.shown_tab {
+            self.shown_tab = self.tab;
+            self.tab_changed = Some(Instant::now());
+        }
+        let fade = match self.tab_changed {
+            Some(at) => {
+                let k = (at.elapsed().as_secs_f32() / TAB_FADE_SECS).min(1.0);
+                if k >= 1.0 {
+                    self.tab_changed = None;
+                } else {
+                    self.ctx.request_repaint();
+                }
+                1.0 - (1.0 - k).powi(3) // ease out
+            }
+            None => 1.0,
+        };
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin { left: 28, right: 28, top: 22, bottom: 12 }))
-            .show(ui, |ui| match self.tab {
-                Tab::Record => self.ui_record(ui),
-                Tab::Clips => self.ui_clips(ui),
-                Tab::Editor => self.ui_editor(ui),
-                Tab::Settings => self.ui_settings(ui),
+            .show(ui, |ui| {
+                if fade < 1.0 {
+                    ui.multiply_opacity(fade);
+                    ui.add_space((1.0 - fade) * 10.0);
+                }
+                match self.tab {
+                    Tab::Record => self.ui_record(ui),
+                    Tab::Clips => self.ui_clips(ui),
+                    Tab::Editor => self.ui_editor(ui),
+                    Tab::Settings => self.ui_settings(ui),
+                }
             });
 
         self.ui_delete_confirm(ui);
@@ -1448,14 +1553,35 @@ impl eframe::App for ClipApp {
             }
             self.cfg.save();
             self.saved_cfg = self.cfg.clone();
+            self.settings_changed_at = Some(Instant::now());
             if hotkeys_changed && self.capturing_hotkey.is_none() {
                 self.register_hotkeys();
             }
         }
+        self.auto_restart_buffer();
     }
 
     fn on_exit(&mut self) {
         self.shutdown_capture();
+    }
+}
+
+/// The part of the settings a running capture depends on. Everything else (hotkeys, startup,
+/// tray, updates, clip naming, Follow my game) is cleared so changing it never restarts the buffer.
+fn capture_settings(c: &Config) -> Config {
+    let d = Config::default();
+    Config {
+        ffmpeg_dir: d.ffmpeg_dir,
+        start_replay_on_launch: d.start_replay_on_launch,
+        close_to_tray: d.close_to_tray,
+        tray_tip_shown: d.tray_tip_shown,
+        check_updates: d.check_updates,
+        auto_monitor: d.auto_monitor,
+        name_clips_after_game: d.name_clips_after_game,
+        hotkey_save_replay: d.hotkey_save_replay,
+        hotkey_toggle_record: d.hotkey_toggle_record,
+        hotkey_toggle_replay: d.hotkey_toggle_replay,
+        ..c.clone()
     }
 }
 

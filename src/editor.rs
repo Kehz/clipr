@@ -35,8 +35,14 @@ pub struct Timeline {
 }
 
 impl Timeline {
+    #[cfg(test)]
     pub fn add_source(&mut self, tools: &Tools, file: &Path) -> Result<()> {
         let info = ffmpeg::probe(tools, file)?;
+        self.add_probed(file, info)
+    }
+
+    /// Add a clip whose details were already read with `ffmpeg::probe`.
+    pub fn add_probed(&mut self, file: &Path, info: ffmpeg::MediaInfo) -> Result<()> {
         if info.duration <= 0.0 || info.width == 0 {
             return Err(anyhow!("{} has no video", file.display()));
         }
@@ -188,6 +194,8 @@ pub struct ExportOpts {
     pub fast_copy: bool,
     /// Kept in the exported file's "genre" tag.
     pub game: Option<String>,
+    /// What was captured ("Monitor 1"), kept in the exported file's "description" tag.
+    pub source: Option<String>,
 }
 
 #[derive(Default)]
@@ -225,9 +233,7 @@ pub fn build_export_args(tl: &Timeline, o: &ExportOpts) -> Result<(Vec<String>, 
         a.extend([s("-f"), s("concat"), s("-safe"), s("0"), s("-i")]);
         a.push(list_path.to_string_lossy().into_owned());
         a.extend([s("-map"), s("0"), s("-c"), s("copy"), s("-movflags"), s("+faststart"), s("-metadata"), s("comment=Edited with Clipr")]);
-        if let Some(g) = &o.game {
-            a.extend([s("-metadata"), format!("genre={g}")]);
-        }
+        a.extend(ffmpeg::clip_tag_args(o.game.as_deref(), o.source.as_deref()));
         a.extend(crate::recorder::title_args(&tl.audio_tracks()));
         a.push(o.out.to_string_lossy().into_owned());
         return Ok((a, Some((list_path, list))));
@@ -322,9 +328,7 @@ pub fn build_export_args(tl: &Timeline, o: &ExportOpts) -> Result<(Vec<String>, 
         a.extend([s("-c:a"), s("aac"), s("-b:a"), format!("{}k", o.audio_kbps)]);
     }
     a.extend([s("-movflags"), s("+faststart"), s("-metadata"), s("comment=Edited with Clipr")]);
-    if let Some(g) = &o.game {
-        a.extend([s("-metadata"), format!("genre={g}")]);
-    }
+    a.extend(ffmpeg::clip_tag_args(o.game.as_deref(), o.source.as_deref()));
     a.push(o.out.to_string_lossy().into_owned());
     Ok((a, None))
 }
@@ -432,6 +436,7 @@ mod tests {
             audio_kbps: 128,
             fast_copy: false,
             game: Some("Test Game".into()),
+            source: Some("Monitor 1".into()),
         };
         let cases = vec![
             base.clone(),
