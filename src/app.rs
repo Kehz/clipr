@@ -99,6 +99,8 @@ struct EditorUi {
     height: u32,
     fps: u32,
     volumes: Vec<f32>,
+    /// Volume each track had before it was muted with the speaker icon.
+    muted_from: Vec<Option<f32>>,
     separate_tracks: bool,
     fast_copy: bool,
     export: SharedExport,
@@ -230,6 +232,7 @@ impl ClipApp {
                 height: 0,
                 fps: 0,
                 volumes: Vec::new(),
+                muted_from: Vec::new(),
                 separate_tracks: false,
                 fast_copy: false,
                 export: Arc::new(Mutex::new(editor::ExportState::default())),
@@ -517,6 +520,7 @@ impl ClipApp {
             }
         }
         self.ed.volumes = self.ed.tl.default_volumes();
+        self.ed.muted_from = vec![None; self.ed.volumes.len()];
         // keep System/Mic as separate tracks on export by default, so they stay editable
         self.ed.separate_tracks = self.ed.tl.audio_tracks().len() > 1;
         self.ed.last_req = None;
@@ -1589,9 +1593,28 @@ impl ClipApp {
             let r = egui::Rect::from_x_y_ranges(x_of(offsets[i])..=x_of(offsets[i] + p.len()), rect.y_range());
             let src = &ed.tl.sources[p.src];
             if let Some(tex) = ed.thumb_tex.get(&src.file) {
+                // Tile thumbnails at their real aspect ratio (never stretched): each tile shows the
+                // strip frame nearest to the time at its centre.
                 let d = src.info.duration.max(0.001);
-                let uv = egui::Rect::from_min_max(egui::pos2((p.start / d) as f32, 0.0), egui::pos2((p.end / d) as f32, 1.0));
-                painter.image(tex.id(), r, uv, Color32::WHITE);
+                let [tw, th] = tex.resolution();
+                let aspect = src.info.width.max(1) as f32 / src.info.height.max(1) as f32;
+                let frame_px = (th as f32 * aspect).round().max(1.0);
+                let count = ((tw as f32 / frame_px).round() as usize).max(1);
+                let tile_w = (r.height() * aspect).max(8.0);
+                let piece_painter = painter.with_clip_rect(r.intersect(painter.clip_rect()));
+                let mut x = r.left();
+                while x < r.right() {
+                    let center_x = (x + tile_w / 2.0).min(r.right());
+                    let t_src = p.start + ((center_x - r.left()) / r.width().max(1.0)) as f64 * p.len();
+                    let idx = ((t_src / d * count as f64) as usize).min(count - 1);
+                    let uv = egui::Rect::from_min_max(
+                        egui::pos2(idx as f32 / count as f32, 0.0),
+                        egui::pos2((idx + 1) as f32 / count as f32, 1.0),
+                    );
+                    let tile = egui::Rect::from_min_size(egui::pos2(x, r.top()), egui::vec2(tile_w, r.height()));
+                    piece_painter.image(tex.id(), tile, uv, Color32::WHITE);
+                    x += tile_w;
+                }
             } else {
                 painter.rect_filled(r, 0.0, palette[p.src % palette.len()].gamma_multiply(0.6));
             }
@@ -2012,12 +2035,29 @@ impl ClipApp {
                 ui.end_row();
                 let tracks = ed.tl.audio_tracks();
                 ed.volumes.resize(tracks.len(), 1.0);
+                ed.muted_from.resize(tracks.len(), None);
                 for (k, name) in tracks.iter().enumerate() {
-                    ui.add_enabled_ui(!ed.fast_copy, |ui| ui.label(format!("🔊 {name}")));
+                    let muted = ed.volumes[k] <= 0.0;
+                    ui.add_enabled_ui(!ed.fast_copy, |ui| {
+                        // click the speaker to mute; click again to restore the previous volume
+                        let icon = if muted { "🔇" } else { "🔊" };
+                        let r = ui
+                            .add(egui::Button::new(format!("{icon} {name}")).frame(false))
+                            .on_hover_text(if muted { "Click to unmute" } else { "Click to mute" });
+                        if r.clicked() {
+                            if muted {
+                                ed.volumes[k] = ed.muted_from[k].take().filter(|v| *v > 0.0).unwrap_or(1.0);
+                            } else {
+                                ed.muted_from[k] = Some(ed.volumes[k]);
+                                ed.volumes[k] = 0.0;
+                            }
+                        }
+                    });
                     ui.add_enabled_ui(!ed.fast_copy, |ui| {
                         let mut pct = ed.volumes[k] * 100.0;
                         if ui.add(egui::Slider::new(&mut pct, 0.0..=200.0).suffix("%")).changed() {
                             ed.volumes[k] = pct / 100.0;
+                            ed.muted_from[k] = None; // a manual change replaces the remembered volume
                         }
                     });
                     ui.end_row();
