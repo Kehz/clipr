@@ -20,3 +20,30 @@ jobs:
           Add-Type -AssemblyName System.Drawing
           $ico = [System.Drawing.Icon]::ExtractAssociatedIcon("$PWD/target/release/clipr.exe")
           "exe icon: $($ico.Width)x$($ico.Height)"
+      - name: Check the installer script compiles
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist/ffmpeg-license | Out-Null
+          Copy-Item target/release/clipr.exe dist/
+          Copy-Item README.md dist/
+          foreach ($f in "ffmpeg.exe","ffprobe.exe","ffmpeg-license/LICENSE") { Set-Content "dist/$f" "placeholder" }
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress | Out-Null }
+          & $iscc /Q "/DAppVersion=0.0.1" "/DSourceDir=$PWD\dist" installer\clipr.iss
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed" }
+          Get-ChildItem out | Select-Object Name, Length
+      - name: Silent install, then uninstall
+        shell: pwsh
+        run: |
+          $setup = (Get-ChildItem out -Filter *-setup.exe | Select-Object -First 1).FullName
+          Start-Process $setup -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/TASKS=autostart" -Wait
+          $dir = "$env:LOCALAPPDATA\Programs\Clipr"
+          Get-ChildItem $dir | Select-Object Name, Length
+          if (-not (Test-Path "$dir\clipr.exe")) { throw "not installed" }
+          (Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run").Clipr
+          Start-Process "$dir\unins000.exe" -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES" -Wait
+          Start-Sleep 3
+          if (Test-Path "$dir\clipr.exe") { throw "not uninstalled" }
+          $run = (Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run").Clipr
+          if ($run) { throw "autostart entry left behind" }
+          "install + uninstall OK"

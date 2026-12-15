@@ -26,6 +26,14 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Version from tag
+        shell: pwsh
+        run: |
+          $ver = $env:TAG.TrimStart('v')
+          "VER=$ver" >> $env:GITHUB_ENV
+          # baked into the exe; the update check compares it with the latest release
+          "CLIPR_VERSION=$ver" >> $env:GITHUB_ENV
+
       - name: Build
         run: cargo build --release --locked
 
@@ -76,6 +84,15 @@ jobs:
           Copy-Item target/release/clipr.exe clipr.exe
           Get-ChildItem clipr.exe, "Clipr-$env:TAG-windows.zip" | Select-Object Name, Length
 
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress | Out-Null }
+          & $iscc /Q "/DAppVersion=$env:VER" "/DSourceDir=$PWD\dist" installer\clipr.iss
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed" }
+          Get-ChildItem out | Select-Object Name, Length
+
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
@@ -84,10 +101,12 @@ jobs:
           generate_release_notes: true
           body: |
             **Downloads**
-            - `Clipr-${{ env.TAG }}-windows.zip`: Clipr + FFmpeg. Unzip and run `clipr.exe`; nothing to install.
+            - `Clipr-${{ env.TAG }}-setup.exe` (recommended): installs Clipr + FFmpeg for your Windows account (no admin needed), adds a Start menu shortcut and keeps itself up to date.
+            - `Clipr-${{ env.TAG }}-windows.zip`: portable. Unzip and run `clipr.exe`; nothing to install, but no automatic updates.
             - `clipr.exe`: the app alone, for PCs that already have FFmpeg 8.1+ installed.
 
             Windows may warn that the app is unrecognised (it isn't code-signed): click **More info → Run anyway**.
           files: |
+            out/Clipr-${{ env.TAG }}-setup.exe
             clipr.exe
             Clipr-${{ env.TAG }}-windows.zip

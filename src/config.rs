@@ -60,6 +60,8 @@ pub struct Config {
     pub close_to_tray: bool,
     /// The "Clipr keeps running in the tray" explanation has been shown.
     pub tray_tip_shown: bool,
+    /// Look for a newer release on GitHub at startup (and twice a day while running).
+    pub check_updates: bool,
 
     pub hotkey_save_replay: String,
     pub hotkey_toggle_record: String,
@@ -96,6 +98,7 @@ impl Default for Config {
             start_replay_on_launch: false,
             close_to_tray: true,
             tray_tip_shown: false,
+            check_updates: true,
             hotkey_save_replay: "Ctrl+Shift+F10".into(),
             hotkey_toggle_record: "Ctrl+Shift+F9".into(),
             hotkey_toggle_replay: "Ctrl+Shift+F11".into(),

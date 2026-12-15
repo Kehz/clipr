@@ -127,6 +127,9 @@ pub fn claim_single_instance() -> bool {
             return false;
         }
         let _ = SHOW_EVENT.set(h as usize);
+        // Held for the life of the process so the installer can tell Clipr is running.
+        let m = wide("Clipr-running");
+        let _ = windows_sys::Win32::System::Threading::CreateMutexW(std::ptr::null(), 0, m.as_ptr());
     }
     true
 }

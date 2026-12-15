@@ -11,6 +11,7 @@ mod preview_video;
 mod recorder;
 mod thumbs;
 mod tray;
+mod updater;
 mod winutil;
 
 fn main() -> eframe::Result {

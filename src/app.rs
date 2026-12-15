@@ -4,6 +4,8 @@ use crate::editor::{self, ExportOpts, SharedExport, SizeMode, Timeline};
 use crate::ffmpeg::{self, Tools};
 use crate::recorder::{Event, Recorder};
 use crate::tray::{Tray, TrayCmd};
+use crate::updater::{self, Release};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::winutil;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use eframe::egui::{self, Color32, RichText};
@@ -33,6 +35,17 @@ const HOTKEY_NAMES: [(&str, Action); 3] = [
     ("Start / stop recording", Action::ToggleRecord),
     ("Turn replay buffer on / off", Action::ToggleReplay),
 ];
+
+enum UpdateState {
+    Idle,
+    Checking,
+    UpToDate,
+    Available(Release),
+    Downloading { rel: Release, done: Arc<AtomicU64>, cancel: Arc<AtomicBool> },
+    /// Downloaded; the UI thread starts the installer and quits.
+    Ready(PathBuf),
+    Failed(String),
+}
 
 type Detect = Arc<Mutex<Option<Result<(Tools, Vec<String>), String>>>>;
 
@@ -154,6 +167,9 @@ pub struct ClipApp {
     autostart_error: Option<String>,
     /// Shown once, the first time closing the window sends Clipr to the tray.
     tray_notice: bool,
+    // updates
+    update: Arc<Mutex<UpdateState>>,
+    update_hidden: bool,
 }
 
 impl ClipApp {
@@ -204,6 +220,19 @@ impl ClipApp {
             let _ = winutil::set_autostart(true);
         }
         let hide_frames = if start_hidden && tray.is_some() { 3 } else { 0 };
+
+        // Look for updates shortly after startup, then twice a day (Clipr can run for days in the tray).
+        let update = Arc::new(Mutex::new(UpdateState::Idle));
+        if cfg.check_updates && updater::is_release_build() {
+            let (update, ctx) = (update.clone(), ctx.clone());
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(5));
+                loop {
+                    run_update_check(&update, &ctx, false);
+                    std::thread::sleep(Duration::from_secs(12 * 3600));
+                }
+            });
+        }
 
         // Find FFmpeg + working encoders in the background (takes a second or two).
         let detect: Detect = Arc::new(Mutex::new(None));
@@ -274,6 +303,8 @@ impl ClipApp {
             autostart,
             autostart_error: None,
             tray_notice: false,
+            update,
+            update_hidden: false,
         };
         app.register_hotkeys();
         app.refresh_clips();
@@ -501,6 +532,16 @@ impl ClipApp {
                 TrayCmd::Quit => self.quit(),
             }
         }
+        let ready = match &*self.update.lock().unwrap() {
+            UpdateState::Ready(p) => Some(p.clone()),
+            _ => None,
+        };
+        if let Some(p) = ready {
+            match updater::launch_installer(&p) {
+                Ok(()) => self.quit(),
+                Err(e) => *self.update.lock().unwrap() = UpdateState::Failed(e),
+            }
+        }
         let (replay, rec, secs) = (self.replay_running(), self.manual_running(), self.cfg.replay_seconds);
         if let Some(t) = &mut self.tray {
             t.update(replay, rec, secs);
@@ -538,6 +579,114 @@ impl ClipApp {
         self.shutdown_capture();
         self.tray = None; // removes the icon now, so no ghost icon is left in the tray
         std::process::exit(0);
+    }
+
+    // ---------------------------------------------------------------- updates
+
+    fn check_updates_now(&mut self) {
+        *self.update.lock().unwrap() = UpdateState::Checking;
+        self.update_hidden = false;
+        let (update, ctx) = (self.update.clone(), self.ctx.clone());
+        std::thread::spawn(move || run_update_check(&update, &ctx, true));
+    }
+
+    fn start_update(&mut self) {
+        let rel = match &*self.update.lock().unwrap() {
+            UpdateState::Available(r) => r.clone(),
+            _ => return,
+        };
+        let (done, cancel) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
+        *self.update.lock().unwrap() = UpdateState::Downloading { rel: rel.clone(), done: done.clone(), cancel: cancel.clone() };
+        let (update, ctx) = (self.update.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            // keep the progress bar moving
+            let ticker = {
+                let (ctx, cancel) = (ctx.clone(), cancel.clone());
+                std::thread::spawn(move || {
+                    while !cancel.load(Ordering::Relaxed) {
+                        ctx.request_repaint();
+                        std::thread::sleep(Duration::from_millis(250));
+                    }
+                })
+            };
+            let res = updater::download(&rel, done, cancel.clone());
+            let cancelled = cancel.swap(true, Ordering::Relaxed);
+            let _ = ticker.join();
+            *update.lock().unwrap() = match res {
+                Ok(path) => UpdateState::Ready(path),
+                Err(_) if cancelled => UpdateState::Available(rel),
+                Err(e) => UpdateState::Failed(e),
+            };
+            ctx.request_repaint();
+        });
+    }
+
+    /// The "new version available" bar under the tabs.
+    fn ui_update_banner(&mut self, ui: &mut egui::Ui) {
+        enum Show {
+            Available(Release),
+            Downloading(Release, u64),
+            Failed(String),
+        }
+        let show = match &*self.update.lock().unwrap() {
+            UpdateState::Available(r) => Show::Available(r.clone()),
+            UpdateState::Downloading { rel, done, .. } => Show::Downloading(rel.clone(), done.load(Ordering::Relaxed)),
+            UpdateState::Failed(e) if !self.update_hidden => Show::Failed(e.clone()),
+            _ => return,
+        };
+        if self.update_hidden && matches!(show, Show::Available(_)) {
+            return;
+        }
+        let accent = Color32::from_rgb(70, 130, 220);
+        egui::Panel::top("update").show(ui, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| match &show {
+                Show::Available(rel) => {
+                    ui.label(RichText::new(format!("Clipr {} is available", rel.version)).strong().color(accent));
+                    ui.label(RichText::new(format!("(you have {})", updater::current_version())).weak());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Later").clicked() {
+                            self.update_hidden = true;
+                        }
+                        if ui.button("What's new").clicked() {
+                            updater::open_url(&rel.page);
+                        }
+                        if updater::is_installed() && rel.setup.is_some() {
+                            let busy = self.manual_running();
+                            let b = ui.add_enabled(!busy, egui::Button::new(RichText::new("Update now").strong()));
+                            let b = if busy { b.on_disabled_hover_text("Finish your recording first.") } else { b.on_hover_text("Downloads the update, closes Clipr, installs it and opens the new version.") };
+                            if b.clicked() {
+                                self.start_update();
+                            }
+                        } else if ui.button("Download").on_hover_text("Opens the release page. Use the setup .exe to get automatic updates.").clicked() {
+                            updater::open_url(&rel.page);
+                        }
+                    });
+                }
+                Show::Downloading(rel, done) => {
+                    let total = rel.setup.as_ref().map(|s| s.1).unwrap_or(0).max(1);
+                    ui.label(format!("Downloading Clipr {}…", rel.version));
+                    let frac = (*done as f32 / total as f32).clamp(0.0, 1.0);
+                    ui.add(egui::ProgressBar::new(frac).desired_width(220.0).text(format!("{:.0} / {:.0} MB", *done as f64 / 1e6, total as f64 / 1e6)));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Cancel").clicked() {
+                            if let UpdateState::Downloading { cancel, .. } = &*self.update.lock().unwrap() {
+                                cancel.store(true, Ordering::Relaxed);
+                            }
+                        }
+                    });
+                }
+                Show::Failed(e) => {
+                    ui.label(RichText::new(format!("Update: {e}")).color(Color32::from_rgb(235, 110, 110)));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Dismiss").clicked() {
+                            self.update_hidden = true;
+                        }
+                    });
+                }
+            });
+            ui.add_space(4.0);
+        });
     }
 
     fn ui_tray_notice(&mut self, ui: &mut egui::Ui) {
@@ -704,6 +853,23 @@ fn fmt_size(b: u64) -> String {
     }
 }
 
+/// Ask GitHub for a newer release. `manual` = the user clicked "Check now" (show errors).
+fn run_update_check(update: &Arc<Mutex<UpdateState>>, ctx: &egui::Context, manual: bool) {
+    let res = updater::check();
+    let mut st = update.lock().unwrap();
+    // never interrupt a download / install in progress
+    if matches!(*st, UpdateState::Downloading { .. } | UpdateState::Ready(_)) {
+        return;
+    }
+    *st = match res {
+        Ok(Some(rel)) => UpdateState::Available(rel),
+        Ok(None) => if manual { UpdateState::UpToDate } else { UpdateState::Idle },
+        Err(e) => if manual { UpdateState::Failed(e) } else { UpdateState::Idle },
+    };
+    drop(st);
+    ctx.request_repaint();
+}
+
 fn open_path(p: &Path) {
     #[cfg(windows)]
     let _ = std::process::Command::new("explorer").arg(p).spawn();
@@ -786,6 +952,8 @@ impl eframe::App for ClipApp {
             });
             ui.add_space(6.0);
         });
+
+        self.ui_update_banner(ui);
 
         egui::Panel::bottom("status").show(ui, |ui| {
             if let Some((_, m, err)) = self.log.last() {
@@ -1132,6 +1300,7 @@ impl ClipApp {
     fn ui_settings(&mut self, ui: &mut egui::Ui) {
         let label_w = 170.0;
         let mut set_clicked = None;
+        let mut check_now = false;
         let mut clear_clicked = None;
         egui::ScrollArea::vertical().show(ui, |ui| {
             // keep a readable column on wide windows
@@ -1177,6 +1346,33 @@ impl ClipApp {
                         ui.vertical(|ui| {
                             ui.add_enabled(self.tray.is_some(), egui::Checkbox::new(&mut c.close_to_tray, "Keep Clipr running in the system tray"));
                             ui.label(RichText::new("Hotkeys keep working. Right-click the tray icon to quit.").weak().small());
+                        });
+                        ui.end_row();
+                        ui.label("Updates");
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(format!("Version {}", updater::current_version()));
+                                let checking = matches!(*self.update.lock().unwrap(), UpdateState::Checking);
+                                if ui.add_enabled(!checking, egui::Button::new("Check now")).clicked() {
+                                    check_now = true;
+                                }
+                                let status = match &*self.update.lock().unwrap() {
+                                    UpdateState::Checking => Some(("Checking…".to_string(), None)),
+                                    UpdateState::UpToDate => Some(("You're up to date.".to_string(), None)),
+                                    UpdateState::Available(r) => Some((format!("Version {} is available (see the bar at the top).", r.version), None)),
+                                    UpdateState::Failed(e) => Some((e.clone(), Some(Color32::from_rgb(235, 110, 110)))),
+                                    _ => None,
+                                };
+                                if let Some((t, c)) = status {
+                                    let mut rt = RichText::new(t).small();
+                                    if let Some(c) = c { rt = rt.color(c) } else { rt = rt.weak() }
+                                    ui.label(rt);
+                                }
+                            });
+                            ui.checkbox(&mut c.check_updates, "Check for updates automatically");
+                            if !updater::is_installed() {
+                                ui.label(RichText::new("Installed with the setup program, Clipr can update itself. This copy can only link to the download.").weak().small());
+                            }
                         });
                         ui.end_row();
                     });
@@ -1387,6 +1583,9 @@ impl ClipApp {
         });
         if let Some(i) = clear_clicked {
             *hotkey_slot(&mut self.cfg, i) = String::new();
+        }
+        if check_now {
+            self.check_updates_now();
         }
         if let Some(i) = set_clicked {
             self.capturing_hotkey = Some(i);
