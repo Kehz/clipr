@@ -1,0 +1,79 @@
+# Builds clipr.exe on Windows and publishes a GitHub Release.
+# Runs when a version tag (v1.2.3) is pushed, or manually from the Actions tab.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to release (e.g. v0.1.0)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Get FFmpeg (bundled in the zip)
+        shell: pwsh
+        run: |
+          # Gyan's Windows build: has NVENC/AMF/QSV and Windows Graphics Capture (gfxcapture).
+          Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile ffmpeg.zip
+          Expand-Archive ffmpeg.zip -DestinationPath ffmpeg-dl
+          $bin = Get-ChildItem ffmpeg-dl -Recurse -Filter ffmpeg.exe | Select-Object -First 1
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item $bin.FullName dist/
+          Copy-Item (Join-Path $bin.DirectoryName "ffprobe.exe") dist/
+          & dist/ffmpeg.exe -hide_banner -version | Select-Object -First 1
+          $gfx = & dist/ffmpeg.exe -hide_banner -h filter=gfxcapture 2>&1 | Out-String
+          if ($gfx -match "monitor_idx") { "gfxcapture: available" } else { "::warning::This FFmpeg build has no gfxcapture; Clipr will fall back to Desktop Duplication" }
+
+      - name: Package
+        shell: pwsh
+        run: |
+          Copy-Item target/release/clipr.exe dist/
+          Copy-Item README.md dist/
+          @"
+          Clipr $env:TAG
+          ==============
+          1. Unzip this folder anywhere (e.g. Documents\Clipr).
+          2. Run clipr.exe. FFmpeg is included next to it, nothing else to install.
+          3. Pick your capture/audio/hotkeys in Settings, then Start replay buffer.
+
+          Windows may show a SmartScreen warning because the exe isn't code-signed:
+          click "More info" -> "Run anyway".
+          "@ | Out-File -Encoding utf8 dist/READ-ME-FIRST.txt
+          Compress-Archive -Path dist/* -DestinationPath "Clipr-$env:TAG-windows.zip"
+          Copy-Item target/release/clipr.exe clipr.exe
+          Get-ChildItem clipr.exe, "Clipr-$env:TAG-windows.zip" | Select-Object Name, Length
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          name: Clipr ${{ env.TAG }}
+          generate_release_notes: true
+          body: |
+            **Downloads**
+            - `Clipr-${{ env.TAG }}-windows.zip`: Clipr + FFmpeg. Unzip and run `clipr.exe`; nothing to install.
+            - `clipr.exe`: the app alone, for PCs that already have FFmpeg 8.1+ installed.
+
+            Windows may warn that the app is unrecognised (it isn't code-signed): click **More info → Run anyway**.
+          files: |
+            clipr.exe
+            Clipr-${{ env.TAG }}-windows.zip
