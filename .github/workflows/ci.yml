@@ -1,11 +1,22 @@
 name: Checks
 
-# Runs on every push and pull request: formatting, lints, tests (including the audio pipe into a
+# Runs on every branch push: formatting, lints, tests (including the audio pipe into a
 # real FFmpeg), a release build, and an install/uninstall of the installer.
+# Not on tag pushes: the tag points at a commit this already checked on its branch, and
+# release.yml does its own quick checks before publishing.
 on:
   push:
-  pull_request:
+    branches: ["**"]
+    paths-ignore:
+      - "**.md"
+      - ".gitignore"
+      - ".github/workflows/release.yml"
   workflow_dispatch:
+
+# A newer push to the same branch cancels the run that is still going for the older one.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   windows:

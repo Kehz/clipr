@@ -731,7 +731,13 @@ mod pipe_tests {
         let st = stop.clone();
         let h = std::thread::spawn(move || {
             let w = ep.connect(&st).expect("ffmpeg connected to the pipe");
-            feed(srcs, w, st, Arc::new(vec![std::sync::atomic::AtomicU32::new(0), std::sync::atomic::AtomicU32::new(0)]), Arc::new(AtomicBool::new(false)));
+            feed(
+                srcs,
+                w,
+                st,
+                Arc::new(vec![std::sync::atomic::AtomicU32::new(0), std::sync::atomic::AtomicU32::new(0)]),
+                Arc::new(AtomicBool::new(false)),
+            );
         });
         let status = child.wait().unwrap();
         stop.store(true, Ordering::Relaxed);
