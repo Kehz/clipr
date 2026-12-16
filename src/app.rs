@@ -667,6 +667,15 @@ impl ClipApp {
                 Event::Info(s) if s == "__autostart" => self.start_replay(),
                 Event::Info(s) => self.msg(s, false),
                 Event::Error(s) => self.msg(s, true),
+                Event::Restart(s) => {
+                    if self.rec.is_some() && self.stopping.is_none() && !self.restart_after_stop {
+                        self.msg(s, false);
+                        // A manual recording is saved by the stop; only the replay buffer comes back.
+                        let replay = self.replay_running();
+                        self.stop_capture();
+                        self.restart_after_stop = replay;
+                    }
+                }
                 Event::ClipSaved(p) => {
                     winutil::clip_saved_sound();
                     self.msg(format!("Saved {}", p.display()), false);

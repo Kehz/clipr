@@ -293,6 +293,9 @@ pub struct Feeder {
     sources: Vec<AudioSource>,
     /// Peak level per source since it was last read (f32 bits), for the UI's meters.
     pub levels: Arc<Vec<std::sync::atomic::AtomicU32>>,
+    /// Set when the audio clock jumped (PC slept, or FFmpeg stopped reading for seconds): the
+    /// capture should be restarted, since audio and video can't be lined up again.
+    pub resync: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     url: String,
     thread: Option<JoinHandle<()>>,
@@ -308,13 +311,15 @@ impl Feeder {
         let levels: Arc<Vec<std::sync::atomic::AtomicU32>> =
             Arc::new((0..srcs.len()).map(|_| std::sync::atomic::AtomicU32::new(0)).collect());
         let lv = levels.clone();
+        let resync = Arc::new(AtomicBool::new(false));
+        let rsy = resync.clone();
         let url = endpoint.url.clone();
         let thread = std::thread::spawn(move || {
             if let Some(out) = endpoint.connect(&st) {
-                feed(srcs, out, st, lv);
+                feed(srcs, out, st, lv, rsy);
             }
         });
-        Self { sources, levels, stop, url, thread: Some(thread) }
+        Self { sources, levels, resync, stop, url, thread: Some(thread) }
     }
 
     pub fn stop(&mut self) {
@@ -346,11 +351,46 @@ struct Rs {
     denoise: Option<Denoiser>,
 }
 
+/// Most audio sent in one go (100 ms). Keeps every buffer and pipe write small, whatever happens.
+const MAX_CHUNK_MS: u64 = 100;
+/// Behind the clock by more than this (the PC slept, or FFmpeg stopped reading for a while):
+/// don't try to make it up. Filling hours of silence at once is what ran FFmpeg out of memory.
+const MAX_GAP_MS: u64 = 5_000;
+
+/// Write all of `buf` (whole frames). A short write keeps its place, so the stream never gets
+/// out of frame alignment, and brief errors are retried instead of closing the pipe mid-frame.
+/// `false` once FFmpeg has gone away.
+fn write_frames(out: &mut dyn Write, mut buf: &[u8], stop: &AtomicBool) -> bool {
+    use std::io::ErrorKind as K;
+    let mut fails = 0;
+    while !buf.is_empty() {
+        match out.write(buf) {
+            Ok(0) => return false,
+            Ok(n) => {
+                buf = &buf[n..];
+                fails = 0;
+            }
+            Err(e) if matches!(e.kind(), K::BrokenPipe | K::NotConnected | K::ConnectionReset | K::ConnectionAborted) => return false,
+            Err(e) if e.kind() == K::Interrupted => {}
+            Err(e) => {
+                fails += 1;
+                if fails > 50 || stop.load(Ordering::Relaxed) {
+                    crate::logfile::write(&format!("Audio pipe write failed: {e}"), true);
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+    true
+}
+
 fn feed(
     srcs: Vec<(Ring, f64, SourceOpts)>,
     mut sock: Box<dyn Write + Send>,
     stop: Arc<AtomicBool>,
     levels: Arc<Vec<std::sync::atomic::AtomicU32>>,
+    resync: Arc<AtomicBool>,
 ) {
     let mut rs: Vec<Rs> = srcs
         .into_iter()
@@ -368,18 +408,35 @@ fn feed(
     let rate = OUT_RATE as u64;
     let lead = rate * 40 / 1000; // run 40 ms ahead of the clock
     let slack = rate * 40 / 1000; // drift allowed before padding/dropping
-    let start = Instant::now();
+    let max_chunk = rate * MAX_CHUNK_MS / 1000;
+    let max_gap = rate * MAX_GAP_MS / 1000;
+    let mut start = Instant::now();
     let mut written: u64 = 0;
     let mut out: Vec<[f32; 2]> = Vec::new();
     let mut bytes: Vec<u8> = Vec::with_capacity(64 * 1024);
 
     while !stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(5));
-        let target = (start.elapsed().as_secs_f64() * rate as f64) as u64 + lead;
+        let mut target = (start.elapsed().as_secs_f64() * rate as f64) as u64 + lead;
         if target <= written {
             continue;
         }
-        let desired = target - written;
+        if target - written > max_gap {
+            // Big jump: move our clock instead of sending the whole gap, and ask for a restart.
+            let behind = (target - written) as f64 / rate as f64;
+            start += Duration::from_secs_f64((target - written - lead) as f64 / rate as f64);
+            target = written + lead;
+            for r in rs.iter_mut() {
+                let n = r.ring.rx.slots(); // what piled up meanwhile is stale
+                if let Ok(c) = r.ring.rx.read_chunk(n) {
+                    c.commit_all();
+                }
+                r.pos = 0.0;
+            }
+            crate::logfile::write(&format!("Audio clock jumped {behind:.1} s (PC asleep or FFmpeg stalled)."), true);
+            resync.store(true, Ordering::Relaxed);
+        }
+        let desired = (target - written).min(max_chunk);
 
         // How many output frames each source can supply; silent/stalled devices don't hold us back.
         let mut n = desired;
@@ -457,8 +514,9 @@ fn feed(
                 bytes.extend_from_slice(&r.to_le_bytes());
             }
         }
+        debug_assert_eq!(bytes.len(), n as usize * out_ch * 4);
         written += n;
-        if sock.write_all(&bytes).is_err() {
+        if !write_frames(&mut *sock, &bytes, &stop) {
             return; // FFmpeg closed
         }
     }
@@ -538,6 +596,7 @@ pub(super) mod tests {
                 sock,
                 st,
                 Arc::new(vec![std::sync::atomic::AtomicU32::new(0), std::sync::atomic::AtomicU32::new(0)]),
+                Arc::new(AtomicBool::new(false)),
             )
         });
         let (mut s, _) = l.accept().unwrap();
@@ -593,6 +652,59 @@ pub(super) mod tests {
         assert!(mix_err < 1e-6);
         assert!(jumps < 20, "mic audio has {jumps} glitches");
     }
+
+    /// Records each write; the first one blocks for a while, like FFmpeg not reading.
+    struct SlowSink {
+        writes: Arc<std::sync::Mutex<Vec<usize>>>,
+        stall: Duration,
+    }
+    impl Write for SlowSink {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            let mut w = self.writes.lock().unwrap();
+            if w.is_empty() {
+                std::thread::sleep(self.stall);
+            }
+            // take an odd number of bytes now and then: short writes must not break frames
+            let n = if w.len() % 3 == 1 { b.len().min(13) } else { b.len() };
+            w.push(n);
+            Ok(n)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn long_stall_is_skipped_not_filled() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let sys = fake(48_000, 440.0, stop.clone(), None);
+        let mic = fake(48_000, 880.0, stop.clone(), None);
+        let writes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let resync = Arc::new(AtomicBool::new(false));
+        let sink: Box<dyn Write + Send> = Box::new(SlowSink { writes: writes.clone(), stall: Duration::from_secs(6) });
+        let (st, rs) = (stop.clone(), resync.clone());
+        let h = std::thread::spawn(move || {
+            feed(
+                vec![(sys, 1.0, SourceOpts { gain: 1.0, denoise: false }), (mic, 1.0, SourceOpts { gain: 1.0, denoise: false })],
+                sink,
+                st,
+                Arc::new(vec![std::sync::atomic::AtomicU32::new(0), std::sync::atomic::AtomicU32::new(0)]),
+                rs,
+            )
+        });
+        std::thread::sleep(Duration::from_secs(8));
+        stop.store(true, Ordering::Relaxed);
+        h.join().unwrap();
+        let w = writes.lock().unwrap();
+        let total: usize = w.iter().sum();
+        let biggest = *w.iter().max().unwrap();
+        println!("{} writes, {total} bytes, biggest {biggest}", w.len());
+        assert!(resync.load(Ordering::Relaxed), "the 6 s stall should ask for a restart");
+        assert_eq!(total % 24, 0, "stream must stay whole 6-channel frames");
+        assert!(biggest <= 4800 * 24, "one write was {biggest} bytes");
+        // ~2 s after the stall, not 8 s of catch-up
+        assert!((total as f64 / 24.0 / 48_000.0) < 4.0, "sent {} s of audio", total as f64 / 24.0 / 48_000.0);
+    }
 }
 
 #[cfg(all(test, windows))]
@@ -619,7 +731,7 @@ mod pipe_tests {
         let st = stop.clone();
         let h = std::thread::spawn(move || {
             let w = ep.connect(&st).expect("ffmpeg connected to the pipe");
-            feed(srcs, w, st, Arc::new(vec![std::sync::atomic::AtomicU32::new(0), std::sync::atomic::AtomicU32::new(0)]));
+            feed(srcs, w, st, Arc::new(vec![std::sync::atomic::AtomicU32::new(0), std::sync::atomic::AtomicU32::new(0)]), Arc::new(AtomicBool::new(false)));
         });
         let status = child.wait().unwrap();
         stop.store(true, Ordering::Relaxed);

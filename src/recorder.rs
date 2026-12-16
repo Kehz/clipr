@@ -39,6 +39,8 @@ pub enum Event {
     Error(String),
     /// The capture process ended (normally or not).
     Stopped,
+    /// The capture can't keep audio in step any more (e.g. after the PC slept): restart it.
+    Restart(String),
 }
 
 /// One keyframe-to-keyframe stretch of the stream (≈1 s).
@@ -245,6 +247,12 @@ impl Recorder {
                         let _ = inner.events.send(Event::Stopped);
                     }
                     return;
+                }
+                let jumped = inner.audio.lock().unwrap().as_ref().is_some_and(|f| f.resync.swap(false, Ordering::Relaxed));
+                if jumped && !inner.stopping.load(Ordering::Relaxed) {
+                    let _ = inner.events.send(Event::Restart(
+                        "Audio fell out of step with the video (was the PC asleep?): restarting the capture.".into(),
+                    ));
                 }
                 if !warned && started.elapsed() > Duration::from_secs(8) && inner.bytes_in.load(Ordering::Relaxed) == 0 {
                     warned = true; // nothing after 8 s: almost always a capture/encoder problem
