@@ -1489,6 +1489,16 @@ impl eframe::App for ClipApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.handle_events();
 
+        // With G-SYNC / FreeSync on for windowed apps, the monitor refreshes only as often as the
+        // focused window draws. Clipr only redraws when something changes, so once the cursor left
+        // its window the whole screen (cursor included) dropped to a few frames a second. While
+        // Clipr has focus, keep drawing every refresh so the display stays at full rate. It stops
+        // as soon as another window (like a game) has focus, or Clipr is minimized or in the tray.
+        let (focused, minimized) = ui.ctx().input(|i| (i.viewport().focused, i.viewport().minimized));
+        if focused == Some(true) && minimized != Some(true) {
+            ui.ctx().request_repaint();
+        }
+
         // Started at sign-in with --tray: eframe shows the window after its first frame, so keep
         // hiding it for a few frames.
         if self.hide_frames > 0 {
