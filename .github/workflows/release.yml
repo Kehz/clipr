@@ -63,10 +63,13 @@ jobs:
           "clipr.exe has no VC++ runtime DLL imports"
 
       - name: Get FFmpeg (bundled in the zip)
+        env:
+          GH_TOKEN: ${{ github.token }}
         shell: pwsh
         run: |
           # Gyan's Windows build: has NVENC/AMF/QSV and Windows Graphics Capture (gfxcapture).
-          Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile ffmpeg.zip
+          # Gyan's "release essentials" build, from its official GitHub mirror (gyan.dev is sometimes down).
+          gh release download --repo GyanD/codexffmpeg --pattern "ffmpeg-*-essentials_build.zip" --output ffmpeg.zip
           Expand-Archive ffmpeg.zip -DestinationPath ffmpeg-dl
           $bin = Get-ChildItem ffmpeg-dl -Recurse -Filter ffmpeg.exe | Select-Object -First 1
           New-Item -ItemType Directory -Force dist | Out-Null

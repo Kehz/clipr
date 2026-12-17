@@ -35,9 +35,12 @@ jobs:
         run: cargo clippy --all-targets --locked -- -D warnings
 
       - name: Get FFmpeg (for the tests)
+        env:
+          GH_TOKEN: ${{ github.token }}
         shell: pwsh
         run: |
-          Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile ffmpeg.zip
+          # Gyan's "release essentials" build, from its official GitHub mirror (gyan.dev is sometimes down).
+          gh release download --repo GyanD/codexffmpeg --pattern "ffmpeg-*-essentials_build.zip" --output ffmpeg.zip
           Expand-Archive ffmpeg.zip -DestinationPath ffmpeg-dl
           $bin = (Get-ChildItem ffmpeg-dl -Recurse -Filter ffmpeg.exe | Select-Object -First 1).DirectoryName
           $bin >> $env:GITHUB_PATH
