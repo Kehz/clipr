@@ -51,6 +51,16 @@ jobs:
       - name: Release build
         run: cargo build --release --locked
 
+      - name: Check clipr.exe doesn't need the VC++ runtime
+        shell: pwsh
+        run: |
+          # The C runtime is linked in (.cargo/config.toml). If the exe imports
+          # VCRUNTIME140.dll or the UCRT DLLs, PCs without the VC++ Redistributable can't start it.
+          $text = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes("$PWD/target/release/clipr.exe"))
+          $bad = [regex]::Matches($text, '(?i)(vcruntime140[_0-9]*|msvcp140[_0-9]*|api-ms-win-crt-[a-z0-9-]+)\.dll') | ForEach-Object { $_.Value } | Sort-Object -Unique
+          if ($bad) { throw "clipr.exe still depends on: $($bad -join ', ')" }
+          "clipr.exe has no VC++ runtime DLL imports"
+
       - name: Check the icon is embedded
         shell: pwsh
         run: |
