@@ -35,8 +35,47 @@ fn device_name(d: &cpal::Device) -> String {
     d.description().map(|x| x.name().to_string()).unwrap_or_else(|_| d.to_string())
 }
 
+/// Runs `f` (cpal device lookup / stream setup) on a fresh thread in COM's multithreaded
+/// apartment, and waits for it.
+///
+/// cpal's WASAPI calls run in whatever COM apartment the calling thread is in. Clipr's UI thread
+/// is a single-threaded apartment (winit sets one up for drag and drop), and some audio drivers
+/// then refuse to activate the device with RPC_E_CHANGED_MODE ("Cannot change thread mode after
+/// it is set"): seen with a wireless headset when the capture restarted after the PC woke up. A
+/// new thread carries no such state. The process-wide MTA usage count keeps the apartment (and
+/// the objects made in it) alive after the thread exits.
+fn in_mta<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            #[cfg(windows)]
+            let inited = unsafe {
+                use std::sync::Once;
+                use windows_sys::Win32::System::Com::{COINIT_MULTITHREADED, CoIncrementMTAUsage, CoInitializeEx};
+                static MTA: Once = Once::new();
+                MTA.call_once(|| {
+                    let mut cookie = std::ptr::null_mut();
+                    CoIncrementMTAUsage(&mut cookie); // never released: the MTA lives as long as Clipr
+                });
+                CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32) >= 0
+            };
+            let out = f();
+            #[cfg(windows)]
+            if inited {
+                unsafe { windows_sys::Win32::System::Com::CoUninitialize() };
+            }
+            out
+        })
+        .join()
+        .unwrap_or_else(|p| std::panic::resume_unwind(p))
+    })
+}
+
 /// Device names for the settings dropdowns.
 pub fn list_devices(kind: Kind) -> Vec<String> {
+    in_mta(|| list_devices_here(kind))
+}
+
+fn list_devices_here(kind: Kind) -> Vec<String> {
     let host = cpal::default_host();
     let devs = match kind {
         Kind::System => host.output_devices().map(|d| d.collect::<Vec<_>>()),
@@ -90,6 +129,10 @@ pub struct AudioSource {
 
 impl AudioSource {
     pub fn open(kind: Kind, name: &str) -> Result<Self> {
+        in_mta(|| Self::open_here(kind, name))
+    }
+
+    fn open_here(kind: Kind, name: &str) -> Result<Self> {
         let dev = find_device(kind, name)?;
         let sup = match kind {
             Kind::System => dev.default_output_config(),
@@ -765,6 +808,29 @@ mod pipe_tests {
         }
         assert!(h.is_finished(), "connect() still waiting after stop");
         assert!(h.join().unwrap(), "connect() should give up when stopped");
+    }
+}
+
+#[cfg(all(test, windows))]
+mod device_tests {
+    use super::*;
+
+    /// Devices open from a thread already in a single-threaded COM apartment, like the UI thread.
+    #[test]
+    #[ignore = "needs audio devices"]
+    fn open_devices_from_sta_thread() {
+        std::thread::spawn(|| {
+            use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+            assert!(unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) } >= 0);
+            let outs = list_devices(Kind::System);
+            assert!(!outs.is_empty(), "no output devices");
+            let mut a = AudioSource::open(Kind::System, "").unwrap();
+            assert!(a.rate > 0);
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(a.ring.take().is_some());
+        })
+        .join()
+        .unwrap();
     }
 }
 
