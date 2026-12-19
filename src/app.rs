@@ -203,6 +203,9 @@ pub struct ClipApp {
     capture_monitor: Option<u32>,
     last_monitor_check: Option<Instant>,
     restart_after_stop: bool,
+    /// The replay buffer couldn't start because an audio device wasn't ready: when to try again,
+    /// and how many tries so far.
+    audio_retry: Option<(Instant, u32)>,
     /// The settings the running capture was started with, to spot changes that need a restart.
     rec_cfg: Option<Config>,
     /// When a setting last changed, so the buffer restarts only once the user stops fiddling.
@@ -383,6 +386,7 @@ impl ClipApp {
             capture_monitor: None,
             last_monitor_check: None,
             restart_after_stop: false,
+            audio_retry: None,
             rec_cfg: None,
             settings_changed_at: None,
             renaming: None,
@@ -489,6 +493,32 @@ impl ClipApp {
         self.rec.as_ref().is_some_and(|r| r.is_manual())
     }
 
+    /// After a failed start because of an audio device, try again a few times (3, 6, 12, 24 s).
+    fn retry_audio_start(&mut self) {
+        let Some((at, tries)) = self.audio_retry else { return };
+        if self.rec.is_some() {
+            self.audio_retry = None;
+            return;
+        }
+        if Instant::now() < at || self.stopping.is_some() {
+            self.ctx.request_repaint_after(Duration::from_millis(500));
+            return;
+        }
+        self.audio_retry = None;
+        self.start_replay(); // fails on audio again => start_recorder sets audio_retry anew
+        if let Some(r) = self.audio_retry.as_mut() {
+            if tries >= 3 {
+                self.audio_retry = None;
+                self.msg(
+                    "Still couldn't open the audio device, so the replay buffer is off. Turn it back on once the device is ready, or pick another one in Settings.",
+                    true,
+                );
+            } else {
+                *r = (Instant::now() + Duration::from_secs(3 << (tries + 1)), tries + 1);
+            }
+        }
+    }
+
     fn start_recorder(&mut self) -> bool {
         if self.rec.is_some() {
             return true;
@@ -542,6 +572,12 @@ impl ClipApp {
             }
             Err(e) => {
                 self.msg(format!("Couldn't start capture: {e:#}"), true);
+                if crate::recorder::is_audio_error(&e) && !self.auto_stop {
+                    // Usually brief (a headset still reconnecting): retry_audio_start tries again.
+                    self.msg("Trying again in a few seconds…", false);
+                    self.audio_retry = Some((Instant::now() + Duration::from_secs(3), 0));
+                    self.ctx.request_repaint_after(Duration::from_millis(500));
+                }
                 false
             }
         }
@@ -1478,6 +1514,7 @@ fn reveal_path(p: &Path) {
 impl eframe::App for ClipApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_events();
+        self.retry_audio_start();
         if self.cfg.auto_monitor && self.replay_running() {
             self.follow_game_monitor();
             ctx.request_repaint_after(Duration::from_secs(2)); // keep checking, even in the tray

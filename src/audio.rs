@@ -84,21 +84,28 @@ fn list_devices_here(kind: Kind) -> Vec<String> {
     devs.map(|v| v.iter().map(device_name).collect()).unwrap_or_default()
 }
 
-fn find_device(kind: Kind, name: &str) -> Result<cpal::Device> {
+/// The enumerated device called `name` (a specific endpoint, not the "follow the default" handle).
+fn named_device(kind: Kind, name: &str) -> Option<cpal::Device> {
     let host = cpal::default_host();
-    if !name.is_empty() {
-        let found = match kind {
-            Kind::System => host.output_devices().ok().and_then(|mut d| d.find(|d| device_name(d) == name)),
-            Kind::Mic => host.input_devices().ok().and_then(|mut d| d.find(|d| device_name(d) == name)),
-        };
-        if let Some(d) = found {
-            return Ok(d);
-        }
+    match kind {
+        Kind::System => host.output_devices().ok().and_then(|mut d| d.find(|d| device_name(d) == name)),
+        Kind::Mic => host.input_devices().ok().and_then(|mut d| d.find(|d| device_name(d) == name)),
     }
+}
+
+/// The device to open, and whether it is the system default (used when `name` is empty or gone).
+fn find_device(kind: Kind, name: &str) -> Result<(cpal::Device, bool)> {
+    if !name.is_empty()
+        && let Some(d) = named_device(kind, name)
+    {
+        return Ok((d, false));
+    }
+    let host = cpal::default_host();
     match kind {
         Kind::System => host.default_output_device(),
         Kind::Mic => host.default_input_device(),
     }
+    .map(|d| (d, true))
     .ok_or_else(|| anyhow!("no default {} device", if kind == Kind::System { "output" } else { "input" }))
 }
 
@@ -129,16 +136,38 @@ pub struct AudioSource {
 
 impl AudioSource {
     pub fn open(kind: Kind, name: &str) -> Result<Self> {
-        in_mta(|| Self::open_here(kind, name))
+        in_mta(|| Self::open_here(kind, name)).or_else(|first| {
+            // Some drivers (seen with a HyperX wireless headset right after the PC wakes) refuse
+            // activation with RPC_E_CHANGED_MODE from the MTA too. One more go on a plain new
+            // thread, where cpal sets up its own (single-threaded) apartment; if that also fails,
+            // report the first error. The app retries the whole start a little later.
+            std::thread::scope(|s| s.spawn(|| Self::open_here(kind, name)).join())
+                .unwrap_or_else(|p| std::panic::resume_unwind(p))
+                .map_err(|_| first)
+        })
     }
 
     fn open_here(kind: Kind, name: &str) -> Result<Self> {
-        let dev = find_device(kind, name)?;
+        let (dev, is_default) = find_device(kind, name)?;
+        match Self::open_device(kind, &dev) {
+            // cpal opens the default device through ActivateAudioInterfaceAsync (so the stream
+            // follows default-device changes). After the PC wakes, with a wireless headset as the
+            // default, that activation has failed with RPC_E_CHANGED_MODE. Fall back to opening
+            // the endpoint itself, by name; if that fails too, report the first error.
+            Err(e) if is_default => match named_device(kind, &device_name(&dev)) {
+                Some(d) => Self::open_device(kind, &d).map_err(|_| e),
+                None => Err(e),
+            },
+            r => r,
+        }
+    }
+
+    fn open_device(kind: Kind, dev: &cpal::Device) -> Result<Self> {
         let sup = match kind {
             Kind::System => dev.default_output_config(),
             Kind::Mic => dev.default_input_config(),
         }
-        .with_context(|| format!("querying audio format of '{}'", device_name(&dev)))?;
+        .with_context(|| format!("querying audio format of '{}'", device_name(dev)))?;
         let config = sup.config();
         let (rate, channels) = (config.sample_rate, config.channels as usize);
         // Holds up to ~5 s; if nothing reads it (stalled feeder), new audio is dropped.
@@ -157,8 +186,8 @@ impl AudioSource {
             }
             last.store(now_ms(), Ordering::Relaxed);
         };
-        let stream = build_stream(&dev, config, sup.sample_format(), push)
-            .with_context(|| format!("opening audio device '{}'", device_name(&dev)))?;
+        let stream =
+            build_stream(dev, config, sup.sample_format(), push).with_context(|| format!("opening audio device '{}'", device_name(dev)))?;
         stream.play().context("starting audio stream")?;
         Ok(Self { kind, rate, ring: Some(Ring { rx, last_push }), stream })
     }
@@ -828,6 +857,11 @@ mod device_tests {
             assert!(a.rate > 0);
             std::thread::sleep(Duration::from_millis(300));
             assert!(a.ring.take().is_some());
+            // The fallback path: the default device's own endpoint, opened by name.
+            let (dev, is_default) = find_device(Kind::System, "").unwrap();
+            assert!(is_default);
+            let named = named_device(Kind::System, &device_name(&dev)).expect("default device not enumerated");
+            assert!(AudioSource::open_device(Kind::System, &named).unwrap().rate > 0);
         })
         .join()
         .unwrap();

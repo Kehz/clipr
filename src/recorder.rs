@@ -98,6 +98,18 @@ struct Inner {
     exited: AtomicBool,
 }
 
+const AUDIO_SYSTEM: &str = "system audio";
+const AUDIO_MIC: &str = "microphone";
+
+/// Did `Recorder::start` fail because an audio device couldn't be opened? (Often brief: a
+/// wireless headset still reconnecting after the PC wakes.)
+pub fn is_audio_error(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        let s = c.to_string();
+        s == AUDIO_SYSTEM || s == AUDIO_MIC
+    })
+}
+
 #[derive(Clone)]
 pub struct Recorder {
     inner: Arc<Inner>,
@@ -111,10 +123,10 @@ impl Recorder {
         // Open audio first: FFmpeg needs to know each stream's rate/channels.
         let mut audio = Vec::new();
         if cfg.record_system_audio {
-            audio.push(AudioSource::open(Kind::System, &cfg.system_device).context("system audio")?);
+            audio.push(AudioSource::open(Kind::System, &cfg.system_device).context(AUDIO_SYSTEM)?);
         }
         if cfg.record_mic {
-            audio.push(AudioSource::open(Kind::Mic, &cfg.mic_device).context("microphone")?);
+            audio.push(AudioSource::open(Kind::Mic, &cfg.mic_device).context(AUDIO_MIC)?);
         }
         // All audio goes to FFmpeg as one stream through one pipe (see audio.rs for why).
         let endpoint = audio::Endpoint::new()?;
