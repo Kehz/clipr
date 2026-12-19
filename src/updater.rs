@@ -124,12 +124,54 @@ pub fn download(rel: &Release, done: Arc<AtomicU64>, cancel: Arc<AtomicBool>) ->
     Ok(path)
 }
 
-/// Start the installer quietly. It waits for Clipr to quit, installs over it and starts the
-/// new version, so the caller should quit right after this returns Ok.
+/// Start the installer quietly. It waits for Clipr to quit and installs over it, so the caller
+/// should quit right after this returns Ok.
+///
+/// Clipr is opened again once the installer is done: a hidden `cmd` runs the installer, waits
+/// for it to finish and then starts the installed exe. (The installer's own "open Clipr after
+/// an update" step didn't reliably bring it back.) If Clipr is already open by then, the second
+/// copy just brings the running one to the front. The installer writes a log next to itself.
 pub fn launch_installer(path: &std::path::Path) -> Result<(), String> {
+    let args = ["/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/UPDATE=1"];
+    let log = path.with_extension("log");
+    #[cfg(windows)]
+    if let Some(mut cmd) = installer_then_relaunch(path, &args, &log) {
+        match cmd.spawn() {
+            Ok(_) => {
+                crate::logfile::write(&format!("Installing update from {} (Clipr reopens when it's done)", path.display()), false);
+                return Ok(());
+            }
+            Err(e) => crate::logfile::write(&format!("Couldn't start the update helper ({e}); running the installer directly"), true),
+        }
+    }
     let mut cmd = std::process::Command::new(path);
-    cmd.args(["/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/UPDATE=1"]);
-    cmd.spawn().map(|_| ()).map_err(|e| format!("Couldn't start the installer: {e}"))
+    cmd.args(args).arg(format!("/LOG={}", log.display()));
+    cmd.spawn().map(|_| ()).map_err(|e| format!("Couldn't start the installer: {e}"))?;
+    crate::logfile::write(&format!("Installing update from {}", path.display()), false);
+    Ok(())
+}
+
+/// `cmd /C start /wait <installer> & start <this exe>`, with no console window. None if a path
+/// has a character cmd would treat specially (then the installer is run on its own).
+#[cfg(windows)]
+fn installer_then_relaunch(installer: &std::path::Path, args: &[&str], log: &std::path::Path) -> Option<std::process::Command> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?.to_path_buf();
+    let paths = [installer.display().to_string(), log.display().to_string(), exe.display().to_string()];
+    if paths.iter().any(|p| p.contains(['"', '%', '^', '&', '|', '<', '>', '!'])) {
+        return None;
+    }
+    let [installer, log, exe] = paths;
+    // /S: cmd drops just the outer pair of quotes. `start "" /wait` waits for the installer
+    // (setup.exe itself waits for the real install to finish); `&` reopens Clipr either way, so a
+    // failed or cancelled update still leaves you with Clipr running.
+    let line = format!("/D /S /C \"start \"\" /wait \"{installer}\" {} /LOG=\"{log}\" & start \"\" \"{exe}\"\"", args.join(" "));
+    let comspec = std::env::var_os("ComSpec").unwrap_or_else(|| "cmd.exe".into());
+    let mut cmd = std::process::Command::new(comspec);
+    cmd.raw_arg(line).current_dir(dir).creation_flags(CREATE_NO_WINDOW);
+    Some(cmd)
 }
 
 pub fn open_url(url: &str) {
