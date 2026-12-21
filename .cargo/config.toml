@@ -1,6 +1,6 @@
-# Link the Microsoft C runtime into clipr.exe instead of loading VCRUNTIME140.dll
+# Link the Microsoft C runtime into kept.exe instead of loading VCRUNTIME140.dll
 # at startup. Without this, PCs that don't have the Visual C++ Redistributable
-# installed can't start Clipr ("VCRUNTIME140.dll was not found").
+# installed can't start Kept ("VCRUNTIME140.dll was not found").
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
 

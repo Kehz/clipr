@@ -38,7 +38,7 @@ fn device_name(d: &cpal::Device) -> String {
 /// Runs `f` (cpal device lookup / stream setup) on a fresh thread in COM's multithreaded
 /// apartment, and waits for it.
 ///
-/// cpal's WASAPI calls run in whatever COM apartment the calling thread is in. Clipr's UI thread
+/// cpal's WASAPI calls run in whatever COM apartment the calling thread is in. Kept's UI thread
 /// is a single-threaded apartment (winit sets one up for drag and drop), and some audio drivers
 /// then refuse to activate the device with RPC_E_CHANGED_MODE ("Cannot change thread mode after
 /// it is set"): seen with a wireless headset when the capture restarted after the PC woke up. A
@@ -54,7 +54,7 @@ fn in_mta<T: Send>(f: impl FnOnce() -> T + Send) -> T {
                 static MTA: Once = Once::new();
                 MTA.call_once(|| {
                     let mut cookie = std::ptr::null_mut();
-                    CoIncrementMTAUsage(&mut cookie); // never released: the MTA lives as long as Clipr
+                    CoIncrementMTAUsage(&mut cookie); // never released: the MTA lives as long as Kept
                 });
                 CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32) >= 0
             };
@@ -283,7 +283,7 @@ impl Endpoint {
         use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_OUTBOUND};
         use windows_sys::Win32::System::Pipes::{CreateNamedPipeW, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT};
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-        let url = format!(r"\\.\pipe\clipr-audio-{}-{:x}", std::process::id(), nonce);
+        let url = format!(r"\\.\pipe\kept-audio-{}-{:x}", std::process::id(), nonce);
         let wide: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
         let h = unsafe {
             CreateNamedPipeW(
@@ -886,7 +886,7 @@ mod pipe_tests {
         let stop = Arc::new(AtomicBool::new(false));
         let ep = Endpoint::new().unwrap();
         let url = ep.url.clone();
-        let out = std::env::temp_dir().join("clipr_pipe_test.wav");
+        let out = std::env::temp_dir().join("kept_pipe_test.wav");
         let mut child = std::process::Command::new("ffmpeg")
             .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "f32le", "-ar", "48000", "-ac", "6", "-i", &url, "-t", "2"])
             .arg(&out)

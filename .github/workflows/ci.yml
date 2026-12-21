@@ -54,35 +54,35 @@ jobs:
       - name: Release build
         run: cargo build --release --locked
 
-      - name: Check clipr.exe doesn't need the VC++ runtime
+      - name: Check kept.exe doesn't need the VC++ runtime
         shell: pwsh
         run: |
           # The C runtime is linked in (.cargo/config.toml). If the exe imports
           # VCRUNTIME140.dll or the UCRT DLLs, PCs without the VC++ Redistributable can't start it.
-          $text = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes("$PWD/target/release/clipr.exe"))
+          $text = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes("$PWD/target/release/kept.exe"))
           $bad = [regex]::Matches($text, '(?i)(vcruntime140[_0-9]*|msvcp140[_0-9]*|api-ms-win-crt-[a-z0-9-]+)\.dll') | ForEach-Object { $_.Value } | Sort-Object -Unique
-          if ($bad) { throw "clipr.exe still depends on: $($bad -join ', ')" }
-          "clipr.exe has no VC++ runtime DLL imports"
+          if ($bad) { throw "kept.exe still depends on: $($bad -join ', ')" }
+          "kept.exe has no VC++ runtime DLL imports"
 
       - name: Check the icon is embedded
         shell: pwsh
         run: |
           Add-Type -AssemblyName System.Drawing
-          $ico = [System.Drawing.Icon]::ExtractAssociatedIcon("$PWD/target/release/clipr.exe")
+          $ico = [System.Drawing.Icon]::ExtractAssociatedIcon("$PWD/target/release/kept.exe")
           "exe icon: $($ico.Width)x$($ico.Height)"
 
       - name: Check the installer script compiles
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist/ffmpeg-license | Out-Null
-          Copy-Item target/release/clipr.exe dist/
+          Copy-Item target/release/kept.exe dist/
           Copy-Item README.md dist/
           New-Item -ItemType Directory -Force dist/licenses | Out-Null
           Copy-Item assets/fonts/LICENSE-*.txt dist/licenses/
           foreach ($f in "ffmpeg.exe","ffprobe.exe","ffmpeg-license/LICENSE") { Set-Content "dist/$f" "placeholder" }
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress | Out-Null }
-          & $iscc /Q "/DAppVersion=0.0.1" "/DSourceDir=$PWD\dist" installer\clipr.iss
+          & $iscc /Q "/DAppVersion=0.0.1" "/DSourceDir=$PWD\dist" installer\kept.iss
           if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed" }
           Get-ChildItem out | Select-Object Name, Length
 
@@ -91,13 +91,13 @@ jobs:
         run: |
           $setup = (Get-ChildItem out -Filter *-setup.exe | Select-Object -First 1).FullName
           Start-Process $setup -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/TASKS=autostart" -Wait
-          $dir = "$env:LOCALAPPDATA\Programs\Clipr"
+          $dir = "$env:LOCALAPPDATA\Programs\Kept"
           Get-ChildItem $dir | Select-Object Name, Length
-          if (-not (Test-Path "$dir\clipr.exe")) { throw "not installed" }
-          (Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run").Clipr
+          if (-not (Test-Path "$dir\kept.exe")) { throw "not installed" }
+          (Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run").Kept
           Start-Process "$dir\unins000.exe" -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES" -Wait
           Start-Sleep 3
-          if (Test-Path "$dir\clipr.exe") { throw "not uninstalled" }
-          $run = (Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run").Clipr
+          if (Test-Path "$dir\kept.exe") { throw "not uninstalled" }
+          $run = (Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run").Kept
           if ($run) { throw "autostart entry left behind" }
           "install + uninstall OK"

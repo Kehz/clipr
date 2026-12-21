@@ -54,14 +54,40 @@ pub fn beep() {
 
 /// The "clip saved" sound (assets/clip-saved.wav, baked into the exe). Plays without blocking.
 pub fn clip_saved_sound() {
+    play_sound(include_bytes!("../assets/clip-saved.wav"));
+}
+
+/// The lower "nothing was saved" sound (assets/clip-failed.wav).
+pub fn clip_failed_sound() {
+    play_sound(include_bytes!("../assets/clip-failed.wav"));
+}
+
+#[cfg_attr(not(windows), allow(unused_variables))]
+fn play_sound(wav: &'static [u8]) {
     #[cfg(windows)]
     {
         use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
-        static WAV: &[u8] = include_bytes!("../assets/clip-saved.wav");
         unsafe {
-            PlaySoundW(WAV.as_ptr() as *const u16, std::ptr::null_mut(), SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+            PlaySoundW(wav.as_ptr() as *const u16, std::ptr::null_mut(), SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
         }
     }
+}
+
+/// Whether one of Kept's own windows is in front (then the app itself shows what happened).
+#[cfg(windows)]
+pub fn kept_in_front() -> bool {
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(GetForegroundWindow(), &mut pid);
+        pid == GetCurrentProcessId()
+    }
+}
+
+#[cfg(not(windows))]
+pub fn kept_in_front() -> bool {
+    true
 }
 
 /// Give the capture process high CPU and GPU scheduling priority so a game maxing out the GPU
@@ -90,7 +116,7 @@ pub fn boost_process(pid: u32) -> String {
             if f(h, 4) == 0 {
                 gpu = "high";
             } else if f(h, 3) == 0 {
-                gpu = "above normal (run Clipr as administrator for high)";
+                gpu = "above normal (run Kept as administrator for high)";
             }
         }
         CloseHandle(h);
@@ -117,9 +143,29 @@ pub fn find_window(_title: &str) -> Option<isize> {
     None
 }
 
+// ------------------------------------------------------------ the old name
+
+/// The app was called Clipr up to 0.9, and its updater reopens `clipr.exe` when it's done (so do
+/// shortcuts pinned to the taskbar). The installer leaves a copy of this exe under that name; it
+/// only starts `kept.exe` next to it. Returns `true` if it did, and this process should exit.
+pub fn hand_over_from_old_name() -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let Some(kept) = renamed_exe(&exe) else { return false };
+    std::process::Command::new(kept).args(std::env::args_os().skip(1)).spawn().is_ok()
+}
+
+/// `kept.exe` next to `exe`, if `exe` goes by the old name.
+fn renamed_exe(exe: &std::path::Path) -> Option<std::path::PathBuf> {
+    let old = exe.file_stem()?.to_str()?.eq_ignore_ascii_case("clipr");
+    let kept = exe.with_file_name(format!("kept{}", std::env::consts::EXE_SUFFIX));
+    (old && kept.is_file()).then_some(kept)
+}
+
 // ------------------------------------------------------------ single instance
 
-/// Makes sure only one Clipr runs. Returns `false` if another copy is already running; that copy
+/// Makes sure only one Kept runs. The names below are from when the app was called Clipr: they
+/// stay, so an old copy and a new one can't run together and old installers still wait for us.
+/// Returns `false` if another copy is already running; that copy
 /// has then been asked to show its window, and this one should just exit.
 #[cfg(windows)]
 pub fn claim_single_instance() -> bool {
@@ -136,7 +182,7 @@ pub fn claim_single_instance() -> bool {
             return false;
         }
         let _ = SHOW_EVENT.set(h as usize);
-        // Held for the life of the process so the installer can tell Clipr is running.
+        // Held for the life of the process so the installer can tell Kept is running.
         let m = wide("Clipr-running");
         let _ = windows_sys::Win32::System::Threading::CreateMutexW(std::ptr::null(), 0, m.as_ptr());
     }
@@ -146,7 +192,7 @@ pub fn claim_single_instance() -> bool {
 #[cfg(windows)]
 static SHOW_EVENT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
 
-/// Calls `f` (on a background thread) whenever a second copy of Clipr is started.
+/// Calls `f` (on a background thread) whenever a second copy of Kept is started.
 #[cfg(windows)]
 pub fn on_second_instance(f: impl Fn() + Send + 'static) {
     use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
@@ -174,13 +220,13 @@ pub fn on_second_instance(_f: impl Fn() + Send + 'static) {}
 /// copy's process id.
 pub const AFTER_CRASH: &str = "--after-crash";
 
-/// Start a new Clipr that waits for this one to close, then opens normally.
+/// Start a new Kept that waits for this one to close, then opens normally.
 #[cfg(windows)]
 pub fn relaunch_after_crash() {
     let Ok(exe) = std::env::current_exe() else { return };
     let pid = std::process::id().to_string();
     if std::process::Command::new(exe).args([AFTER_CRASH, &pid]).spawn().is_ok() {
-        crate::logfile::write("Reopening Clipr after the crash.", false);
+        crate::logfile::write("Reopening Kept after the crash.", false);
     }
 }
 
@@ -188,13 +234,13 @@ pub fn relaunch_after_crash() {
 pub fn relaunch_after_crash() {}
 
 /// If started by `relaunch_after_crash`: wait (up to 10 s) for the crashed copy to close, so this
-/// one can take over as the only Clipr.
+/// one can take over as the only Kept.
 pub fn wait_for_crashed_copy() {
     let args: Vec<String> = std::env::args().collect();
     let Some(pid) = args.iter().position(|a| a == AFTER_CRASH).and_then(|i| args.get(i + 1)?.parse::<u32>().ok()) else {
         return;
     };
-    crate::logfile::write("Clipr reopened after a crash.", false);
+    crate::logfile::write("Kept reopened after a crash.", false);
     #[cfg(windows)]
     unsafe {
         use windows_sys::Win32::Foundation::CloseHandle;
@@ -214,7 +260,10 @@ pub fn wait_for_crashed_copy() {
 #[cfg(windows)]
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 #[cfg(windows)]
-const RUN_VALUE: &str = "Clipr";
+const RUN_VALUE: &str = "Kept";
+/// The entry's name while the app was called Clipr (up to 0.9).
+#[cfg(windows)]
+const OLD_RUN_VALUE: &str = "Clipr";
 
 #[cfg(windows)]
 fn wide(s: &str) -> Vec<u16> {
@@ -227,11 +276,17 @@ pub fn autostart_command() -> Option<String> {
     Some(format!("\"{}\" --tray", exe.display()))
 }
 
-/// What's registered to run at sign-in for Clipr, if anything.
+/// What's registered to run at sign-in for Kept, if anything. An entry under the old name comes
+/// first: it doesn't match `autostart_command`, so the app replaces it when it opens.
 #[cfg(windows)]
 pub fn autostart_registered() -> Option<String> {
+    run_entry(OLD_RUN_VALUE).or_else(|| run_entry(RUN_VALUE))
+}
+
+#[cfg(windows)]
+fn run_entry(name: &str) -> Option<String> {
     use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
-    let (key, val) = (wide(RUN_KEY), wide(RUN_VALUE));
+    let (key, val) = (wide(RUN_KEY), wide(name));
     let mut buf = vec![0u16; 1024];
     let mut bytes = (buf.len() * 2) as u32;
     let r = unsafe {
@@ -253,14 +308,15 @@ pub fn autostart_registered() -> Option<String> {
     Some(s.trim_end_matches('\0').to_string())
 }
 
-/// Turn "start Clipr when I sign in to Windows" on or off (per user, no admin needed).
+/// Turn "start Kept when I sign in to Windows" on or off (per user, no admin needed).
 #[cfg(windows)]
 pub fn set_autostart(on: bool) -> Result<(), String> {
     use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegDeleteKeyValueW, RegSetKeyValueW};
-    let (key, val) = (wide(RUN_KEY), wide(RUN_VALUE));
+    let (key, val, old_val) = (wide(RUN_KEY), wide(RUN_VALUE), wide(OLD_RUN_VALUE));
     let r = unsafe {
+        RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), old_val.as_ptr());
         if on {
-            let cmd = wide(&autostart_command().ok_or("can't find Clipr's exe")?);
+            let cmd = wide(&autostart_command().ok_or("can't find Kept's exe")?);
             RegSetKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), val.as_ptr(), REG_SZ, cmd.as_ptr() as *const _, (cmd.len() * 2) as u32)
         } else {
             match RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), val.as_ptr()) {
@@ -347,7 +403,7 @@ fn monitor_handles() -> Vec<usize> {
     out
 }
 
-/// What's in the foreground, unless it's Clipr itself or the desktop / taskbar.
+/// What's in the foreground, unless it's Kept itself or the desktop / taskbar.
 #[cfg(windows)]
 pub fn foreground_app() -> Option<ForegroundApp> {
     use windows_sys::Win32::Foundation::{CloseHandle, RECT};
@@ -514,6 +570,19 @@ pub fn copy_files_to_clipboard(_paths: &[std::path::PathBuf]) -> Result<(), Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_exe_name_hands_over() {
+        let dir = std::env::temp_dir().join(format!("kept_exe_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = |name: &str| dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+        assert_eq!(renamed_exe(&exe("clipr")), None); // nothing to hand over to
+        std::fs::write(exe("kept"), "").unwrap();
+        assert_eq!(renamed_exe(&exe("clipr")), Some(exe("kept")));
+        assert_eq!(renamed_exe(&exe("Clipr")), Some(exe("kept")));
+        assert_eq!(renamed_exe(&exe("kept")), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
     #[test]
     fn safe_names() {
         assert_eq!(file_safe_name("Marvel Rivals  "), "Marvel Rivals");

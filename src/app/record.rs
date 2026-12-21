@@ -8,7 +8,7 @@ const SIDE_W: f32 = 300.0;
 impl ClipApp {
     pub(super) fn ui_record(&mut self, ui: &mut egui::Ui) {
         self.poll_live(ui.ctx());
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("page_record").auto_shrink([false, false]).show(ui, |ui| {
             let avail = ui.available_width();
             let narrow = avail < 860.0;
             let main_w = if narrow { avail } else { avail - SIDE_W - 24.0 };
@@ -82,7 +82,7 @@ impl ClipApp {
         // ---- preview
         let h = (w * 9.0 / 16.0).clamp(220.0, 440.0);
         let (rect, _) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::hover());
-        ui.painter().rect_filled(rect, 16.0, theme::SURFACE);
+        ui.painter().rect_filled(rect, 16.0, theme::surface());
         let det = self.detect.lock().unwrap().clone();
         let replay = self.replay_running();
         let manual = self.manual_running();
@@ -106,11 +106,11 @@ impl ClipApp {
                 egui::Image::new((tex.id(), rect.size())).uv(uv).corner_radius(16.0).paint_at(ui, rect);
             }
             _ if self.rec.is_some() => theme::empty_state(ui, rect, icon::MONITOR, "Starting capture…"),
-            _ => theme::empty_state(ui, rect, icon::MONITOR, "Replay buffer is off. Start it to see a live preview."),
+            _ => theme::empty_state(ui, rect, icon::MONITOR, "Replay buffer is off"),
         }
         if self.rec.is_some() {
             let tl = rect.left_top() + egui::vec2(16.0, 16.0);
-            let badge = if manual {
+            if manual {
                 let secs = self.rec_started.map(|t| t.elapsed().as_secs()).unwrap_or(0);
                 theme::overlay_badge(
                     ui,
@@ -118,47 +118,23 @@ impl ClipApp {
                     egui::Align2::LEFT_TOP,
                     &format!("● REC {}:{:02}", secs / 60, secs % 60),
                     theme::semibold(12.0),
-                    theme::RED_TEXT,
-                )
+                    theme::red_text(),
+                );
             } else {
-                theme::overlay_badge(ui, tl, egui::Align2::LEFT_TOP, "● LIVE", theme::semibold(12.0), theme::GREEN)
-            };
-            theme::overlay_badge(
-                ui,
-                badge.right_top() + egui::vec2(8.0, 0.0),
-                egui::Align2::LEFT_TOP,
-                &format!("{} · {} fps", self.target_label(), self.cfg.fps),
-                theme::regular(12.0),
-                theme::TEXT,
-            );
+                theme::overlay_badge(ui, tl, egui::Align2::LEFT_TOP, "● LIVE", theme::semibold(12.0), theme::accent());
+            }
             if let Some(rec) = &self.rec {
                 let bl = rect.left_bottom() + egui::vec2(16.0, -16.0);
                 if replay {
                     let have = rec.buffered_secs();
                     let want = self.cfg.replay_seconds;
-                    let (top, big) = if have + 1 >= want {
-                        ("Replay buffer", format!("Last {want} seconds ready"))
-                    } else {
-                        ("Replay buffer filling", format!("{have} of {want} seconds"))
-                    };
-                    let g1 = ui.painter().layout_no_wrap(top.into(), theme::regular(12.0), theme::SUBTLE);
-                    let g2 = ui.painter().layout_no_wrap(big, theme::display(21.0), theme::TEXT);
-                    let size = egui::vec2(g1.size().x.max(g2.size().x) + 28.0, g1.size().y + g2.size().y + 20.0);
+                    let text = if have + 1 >= want { format!("Last {want} seconds ready") } else { format!("{have} of {want} seconds") };
+                    let text = ui.painter().layout_no_wrap(text, theme::display(21.0), theme::text());
+                    let size = text.size() + egui::vec2(28.0, 18.0);
                     let r = egui::Align2::LEFT_BOTTOM.anchor_size(bl, size);
                     ui.painter().rect_filled(r, 10.0, theme::scrim(0.8));
-                    let gh = g1.size().y;
-                    ui.painter().galley(r.min + egui::vec2(14.0, 9.0), g1, theme::SUBTLE);
-                    ui.painter().galley(r.min + egui::vec2(14.0, 11.0 + gh), g2, theme::TEXT);
+                    ui.painter().galley(r.min + egui::vec2(14.0, 9.0), text, theme::text());
                 }
-                let mb = rec.buffer_bytes() as f64 / 1e6;
-                theme::overlay_badge(
-                    ui,
-                    rect.right_bottom() + egui::vec2(-16.0, -16.0),
-                    egui::Align2::RIGHT_BOTTOM,
-                    &format!("{mb:.0} MB in memory"),
-                    theme::regular(12.0),
-                    theme::SUBTLE,
-                );
             }
         }
 
@@ -171,18 +147,23 @@ impl ClipApp {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
             let save = format!("Save last {} s", self.cfg.replay_seconds);
-            if theme::action_tile(ui, tw, icon::DOWNLOAD, &save, &self.cfg.hotkey_save_replay, Kind::Light, replay)
+            if theme::action_tile(ui, tw, (icon::DOWNLOAD, None), &save, &self.cfg.hotkey_save_replay, Kind::Accent, replay)
                 .on_disabled_hover_text("Start the replay buffer first.")
                 .clicked()
             {
                 act = Some(Action::SaveReplay);
             }
-            let (ri, rl) = if manual { (icon::STOP, "Stop recording") } else { (icon::RECORD, "Start recording") };
-            if theme::action_tile(ui, tw, ri, rl, &self.cfg.hotkey_toggle_record, Kind::Red, ready).clicked() {
+            // red while a recording runs; otherwise only the icon is
+            let (ri, rl, rk, rc) = if manual {
+                (icon::STOP, "Stop recording", Kind::Red, None)
+            } else {
+                (icon::RECORD, "Start recording", Kind::Dark, Some(theme::red()))
+            };
+            if theme::action_tile(ui, tw, (ri, rc), rl, &self.cfg.hotkey_toggle_record, rk, ready).clicked() {
                 act = Some(Action::ToggleRecord);
             }
             let (bi, bl) = if replay { (icon::STOP, "Stop buffer") } else { (icon::PLAY, "Start buffer") };
-            if theme::action_tile(ui, tw, bi, bl, &self.cfg.hotkey_toggle_replay, Kind::Dark, ready).clicked() {
+            if theme::action_tile(ui, tw, (bi, None), bl, &self.cfg.hotkey_toggle_replay, Kind::Dark, ready).clicked() {
                 act = Some(Action::ToggleReplay);
             }
         });
@@ -193,10 +174,10 @@ impl ClipApp {
         // ---- replay length
         ui.add_space(14.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Replay length").color(theme::MUTED));
-            ui.add(egui::Slider::new(&mut self.cfg.replay_seconds, 5..=600).suffix(" s"));
+            ui.label(RichText::new("Replay length").color(theme::muted()));
+            let r = ui.add(egui::Slider::new(&mut self.cfg.replay_seconds, 5..=600).suffix(" s"));
             if self.replay_running() {
-                ui.label(RichText::new("changing it restarts the buffer").size(12.0).color(theme::MUTED));
+                r.on_hover_text("Changing this restarts the replay buffer.");
             }
         });
 
@@ -204,8 +185,8 @@ impl ClipApp {
         if let Some(e) = self.hk_error.clone() {
             ui.add_space(12.0);
             theme::card(ui, |ui| {
-                ui.label(RichText::new(format!("{}  Hotkey problem", icon::KEYBOARD)).font(theme::semibold(14.0)).color(theme::AMBER));
-                ui.label(RichText::new(e).color(theme::SUBTLE));
+                ui.label(RichText::new(format!("{}  Hotkey problem", icon::KEYBOARD)).font(theme::semibold(14.0)).color(theme::amber()));
+                ui.label(RichText::new(e).color(theme::subtle()));
             });
         }
         let last_err = self.log.iter().enumerate().rev().find(|(_, (_, _, err))| *err).map(|(i, (_, m, _))| (i, m.clone()));
@@ -216,7 +197,7 @@ impl ClipApp {
                     ui.label(
                         RichText::new(format!("{}  Something went wrong", icon::WARNING))
                             .font(theme::semibold(14.0))
-                            .color(theme::RED_TEXT),
+                            .color(theme::red_text()),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if theme::icon_button(ui, icon::X, "Dismiss", Kind::Grey, true).clicked() {
@@ -231,26 +212,6 @@ impl ClipApp {
                 ui.add(egui::TextEdit::multiline(&mut text).desired_width(f32::INFINITY).desired_rows(3).font(egui::TextStyle::Monospace));
             });
         }
-
-        ui.add_space(12.0);
-        egui::CollapsingHeader::new(RichText::new("Log").color(theme::MUTED)).default_open(false).show(ui, |ui| {
-            if ui
-                .add(
-                    egui::Label::new(RichText::new(format!("{}  Open the full log file", icon::OPEN)).size(12.0).color(theme::BLUE))
-                        .sense(egui::Sense::click()),
-                )
-                .on_hover_text(crate::logfile::path().display().to_string())
-                .clicked()
-            {
-                reveal_path(&crate::logfile::path());
-            }
-            egui::ScrollArea::vertical().id_salt("log").max_height(220.0).stick_to_bottom(true).show(ui, |ui| {
-                for (t, m, err) in &self.log {
-                    let c = if *err { theme::RED_TEXT } else { theme::MUTED };
-                    ui.label(RichText::new(format!("[{:>4}s ago] {m}", t.elapsed().as_secs())).color(c).monospace().size(12.0));
-                }
-            });
-        });
     }
 
     fn target_label(&self) -> String {
@@ -265,7 +226,59 @@ impl ClipApp {
         }
     }
 
-    fn current_encoder_label(&self) -> String {
+    /// Pick what to capture: follow the game, a monitor, or one window.
+    fn source_picker(&mut self, ui: &mut egui::Ui) {
+        #[derive(Clone, PartialEq)]
+        enum Source {
+            Auto,
+            Monitor(u32),
+            Window(String),
+        }
+        let c = &self.cfg;
+        let now = match c.target {
+            CaptureTarget::Monitor if c.auto_monitor => Source::Auto,
+            CaptureTarget::Monitor => Source::Monitor(c.monitor_index),
+            CaptureTarget::Window => Source::Window(c.window_title.clone()),
+        };
+        let mut pick = now.clone();
+        let resp =
+            egui::ComboBox::from_id_salt("rec_source").width(170.0).truncate().selected_text(self.target_label()).show_ui(ui, |ui| {
+                ui.set_min_width(260.0);
+                ui.selectable_value(&mut pick, Source::Auto, "Auto (follows your game)");
+                let known = self.monitors.len().max(1);
+                for i in 0..known {
+                    let label = match self.monitors.get(i) {
+                        Some(m) => format!("Monitor {} · {}×{}{}", i + 1, m.width, m.height, if m.primary { " · main" } else { "" }),
+                        None => format!("Monitor {}", i + 1),
+                    };
+                    ui.selectable_value(&mut pick, Source::Monitor(i as u32), label);
+                }
+                if !self.windows.is_empty() {
+                    ui.separator();
+                    ui.label(RichText::new("One window").size(12.0).color(theme::muted()));
+                    for w in &self.windows {
+                        ui.add(egui::Button::selectable(pick == Source::Window(w.clone()), w.as_str()).truncate())
+                            .clicked()
+                            .then(|| pick = Source::Window(w.clone()));
+                    }
+                }
+            });
+        if resp.response.clicked() {
+            self.monitors = winutil::list_monitors(); // up to date each time the list opens
+            self.windows = winutil::list_windows();
+        }
+        if pick != now {
+            let c = &mut self.cfg;
+            match pick {
+                Source::Auto => (c.target, c.auto_monitor) = (CaptureTarget::Monitor, true),
+                Source::Monitor(i) => (c.target, c.auto_monitor, c.monitor_index) = (CaptureTarget::Monitor, false, i),
+                Source::Window(w) => (c.target, c.window_title) = (CaptureTarget::Window, w),
+            }
+        }
+    }
+
+    /// The encoder in use, e.g. "NVIDIA · H.264".
+    pub(super) fn current_encoder_label(&self) -> String {
         match &*self.detect.lock().unwrap() {
             Some(Ok((_, enc))) if self.cfg.encoder.is_empty() => ffmpeg::best_encoder(enc, self.cfg.codec)
                 .or_else(|| ffmpeg::best_encoder(enc, ffmpeg::Codec::H264))
@@ -281,52 +294,71 @@ impl ClipApp {
         theme::card(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 10.0;
             theme::card_title(ui, "Capturing");
-            theme::kv(ui, "Source", self.target_label());
-            theme::kv(ui, "Encoder", self.current_encoder_label());
-            let q = match self.cfg.quality {
-                18 => "High".to_string(),
-                23 => "Balanced".to_string(),
-                28 => "Small files".to_string(),
-                q => format!("Custom ({q})"),
+            let control = |ui: &mut egui::Ui, name: &str, add: &mut dyn FnMut(&mut egui::Ui)| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(name).color(theme::muted()));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| add(ui));
+                });
             };
-            theme::kv(ui, "Quality", format!("{q} · {} fps", self.cfg.fps));
+            control(ui, "Source", &mut |ui| self.source_picker(ui));
+            control(ui, "Quality", &mut |ui| {
+                let q = &mut self.cfg.quality;
+                let name = match *q {
+                    18 => "High".to_string(),
+                    23 => "Balanced".to_string(),
+                    28 => "Small files".to_string(),
+                    q => format!("Custom ({q})"),
+                };
+                egui::ComboBox::from_id_salt("rec_quality").width(170.0).selected_text(name).show_ui(ui, |ui| {
+                    for (v, label) in [(18, "High"), (23, "Balanced"), (28, "Small files")] {
+                        ui.selectable_value(q, v, label);
+                    }
+                });
+            });
             ui.add_space(2.0);
             ui.separator();
             let live = self.rec.is_some();
+            let c = &mut self.cfg;
             let rows = [
-                (self.cfg.record_system_audio, "System audio".to_string(), self.cfg.system_volume, self.meters[0]),
-                (
-                    self.cfg.record_mic,
-                    if self.cfg.mic_noise_suppression { "Microphone · noise filter".to_string() } else { "Microphone".to_string() },
-                    self.cfg.mic_volume,
-                    self.meters[1],
-                ),
+                (&mut c.record_system_audio, "System audio", c.system_volume, self.meters[0], icon::SPEAKER, icon::SPEAKER_X),
+                (&mut c.record_mic, "Microphone", c.mic_volume, self.meters[1], icon::MIC, icon::MIC),
             ];
-            let mut any = false;
-            for (on, name, vol, level) in rows {
-                if !on {
-                    continue;
-                }
-                any = true;
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 6.0;
-                    theme::kv(ui, &name, RichText::new(format!("{vol}%")).size(13.0).color(theme::MUTED));
-                    theme::bar(ui, if live { level } else { 0.0 }, theme::GREEN);
+            for (on, name, vol, level, icon_on, icon_off) in rows {
+                ui.horizontal(|ui| {
+                    let (glyph, tip) = if *on { (icon_on, "Turn off") } else { (icon_off, "Turn on") };
+                    let r = theme::icon_button(ui, glyph, tip, if *on { Kind::Grey } else { Kind::Dark }, true);
+                    if !*on && icon_on == icon_off {
+                        // no crossed-out version of this icon in the font: draw the line
+                        let c = r.rect.center();
+                        let d = egui::vec2(7.0, 7.0);
+                        ui.painter().line_segment([c - d, c + d], egui::Stroke::new(1.5, theme::text()));
+                    }
+                    if r.clicked() {
+                        *on = !*on;
+                    }
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        let state = if *on { format!("{vol}%") } else { "Off".to_string() };
+                        theme::kv(ui, name, RichText::new(state).size(13.0).color(theme::muted()));
+                        theme::bar(ui, if live && *on { level } else { 0.0 }, theme::accent());
+                    });
                 });
             }
-            if !any {
-                ui.label(RichText::new("No audio is being recorded.").color(theme::MUTED));
+            if self.manual_running() {
+                ui.label(RichText::new("Changes apply after this recording.").size(12.0).color(theme::muted()));
+            } else if self.replay_running() {
+                ui.label(RichText::new("Changes restart the replay buffer.").size(12.0).color(theme::muted()));
             }
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Saving to").color(theme::MUTED));
+                ui.label(RichText::new("Saving to").color(theme::muted()));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let name = self.cfg.output_dir.file_name().unwrap_or_default().to_string_lossy().to_string();
                     let r = ui
                         .add(
-                            egui::Label::new(RichText::new(format!("{}  {name}", icon::FOLDER)).color(theme::TEXT))
+                            egui::Label::new(RichText::new(format!("{}  {name}", icon::FOLDER)).color(theme::text()))
                                 .sense(egui::Sense::click()),
                         )
-                        .on_hover_text(format!("{}\nClick to open", self.cfg.output_dir.display()))
+                        .on_hover_text(format!("{}", self.cfg.output_dir.display()))
                         .on_hover_cursor(egui::CursorIcon::PointingHand);
                     if r.clicked() {
                         let _ = std::fs::create_dir_all(&self.cfg.output_dir);
@@ -344,7 +376,7 @@ impl ClipApp {
                 theme::card_title(ui, "Recent clips");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .add(egui::Label::new(RichText::new("See all").size(13.0).color(theme::MUTED)).sense(egui::Sense::click()))
+                        .add(egui::Label::new(RichText::new("See all").size(13.0).color(theme::muted())).sense(egui::Sense::click()))
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .clicked()
                     {
@@ -354,7 +386,7 @@ impl ClipApp {
             });
             let recent: Vec<(PathBuf, u64)> = self.clips.iter().take(3).map(|c| (c.path.clone(), c.size)).collect();
             if recent.is_empty() {
-                ui.label(RichText::new("Clips you save show up here.").color(theme::MUTED));
+                ui.label(RichText::new("No clips yet.").color(theme::muted()));
             }
             for (p, size) in recent {
                 let r = ui
@@ -366,28 +398,28 @@ impl ClipApp {
                             }
                             None => {
                                 let (r, _) = ui.allocate_exact_size(egui::vec2(96.0, 54.0), egui::Sense::hover());
-                                ui.painter().rect_filled(r, 8.0, theme::RAISED);
+                                ui.painter().rect_filled(r, 8.0, theme::raised());
                             }
                         }
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 2.0;
                             ui.add_space(2.0);
                             ui.add(
-                                egui::Label::new(RichText::new(clip_title(&p)).font(theme::semibold(14.0)).color(theme::TEXT)).truncate(),
+                                egui::Label::new(RichText::new(clip_title(&p)).font(theme::semibold(14.0)).color(theme::text())).truncate(),
                             );
                             ui.add(
-                                egui::Label::new(RichText::new(clip_subtitle(&self.thumbs, &p)).size(12.0).color(theme::MUTED)).truncate(),
+                                egui::Label::new(RichText::new(clip_subtitle(&self.thumbs, &p)).size(12.0).color(theme::muted()))
+                                    .truncate(),
                             );
                             let dur = thumb.map(|(_, d)| fmt_duration(d) + " · ").unwrap_or_default();
-                            ui.label(RichText::new(format!("{dur}{}", fmt_size(size))).size(12.0).color(theme::MUTED));
+                            ui.label(RichText::new(format!("{dur}{}", fmt_size(size))).size(12.0).color(theme::muted()));
                         });
                     })
                     .response
                     .interact(egui::Sense::click())
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text("Open in the editor");
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
                 if r.hovered() {
-                    ui.painter().rect_stroke(r.rect.expand(4.0), 10.0, egui::Stroke::new(1.0, theme::BORDER2), egui::StrokeKind::Inside);
+                    ui.painter().rect_stroke(r.rect.expand(4.0), 10.0, egui::Stroke::new(1.0, theme::border2()), egui::StrokeKind::Inside);
                 }
                 if r.clicked() {
                     open = Some(p);
@@ -461,14 +493,14 @@ pub(super) fn clip_origin(tags: Option<crate::thumbs::Tags>, p: &Path) -> Option
 }
 
 /// Second line under a clip: "Deadlock · Today, 1:11 AM", or "Monitor 1 · Today, 1:11 AM" for
-/// a screen recording with no game in front.
+/// a screen recording with no game in front. Just the time when the clip is named after the game.
 pub(super) fn clip_subtitle(thumbs: &crate::thumbs::Thumbs, p: &Path) -> String {
     subtitle_with(thumbs.tags(p), p)
 }
 
 /// `clip_subtitle` with the clip's tags already known (e.g. read when it was opened).
 pub(super) fn subtitle_with(tags: Option<crate::thumbs::Tags>, p: &Path) -> String {
-    match clip_origin(tags, p) {
+    match clip_origin(tags, p).filter(|g| *g != clip_title(p)) {
         Some(g) => format!("{g} · {}", clip_when(p)),
         None => clip_when(p),
     }

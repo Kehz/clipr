@@ -1,4 +1,4 @@
-# Builds clipr.exe on Windows and publishes a GitHub Release.
+# Builds kept.exe on Windows and publishes a GitHub Release.
 # Runs when a version tag (v1.2.3) is pushed, or manually from the Actions tab.
 name: Release
 
@@ -47,20 +47,20 @@ jobs:
           $ver = $env:TAG.TrimStart('v')
           "VER=$ver" >> $env:GITHUB_ENV
           # baked into the exe; the update check compares it with the latest release
-          "CLIPR_VERSION=$ver" >> $env:GITHUB_ENV
+          "KEPT_VERSION=$ver" >> $env:GITHUB_ENV
 
       - name: Build
         run: cargo build --release --locked
 
-      - name: Check clipr.exe doesn't need the VC++ runtime
+      - name: Check kept.exe doesn't need the VC++ runtime
         shell: pwsh
         run: |
           # The C runtime is linked in (.cargo/config.toml). If the exe imports
           # VCRUNTIME140.dll or the UCRT DLLs, PCs without the VC++ Redistributable can't start it.
-          $text = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes("$PWD/target/release/clipr.exe"))
+          $text = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes("$PWD/target/release/kept.exe"))
           $bad = [regex]::Matches($text, '(?i)(vcruntime140[_0-9]*|msvcp140[_0-9]*|api-ms-win-crt-[a-z0-9-]+)\.dll') | ForEach-Object { $_.Value } | Sort-Object -Unique
-          if ($bad) { throw "clipr.exe still depends on: $($bad -join ', ')" }
-          "clipr.exe has no VC++ runtime DLL imports"
+          if ($bad) { throw "kept.exe still depends on: $($bad -join ', ')" }
+          "kept.exe has no VC++ runtime DLL imports"
 
       - name: Get FFmpeg (bundled in the zip)
         env:
@@ -89,38 +89,38 @@ jobs:
           Get-ChildItem dist/ffmpeg-license | Select-Object Name, Length
           & dist/ffmpeg.exe -hide_banner -version | Select-Object -First 1
           $gfx = & dist/ffmpeg.exe -hide_banner -h filter=gfxcapture 2>&1 | Out-String
-          if ($gfx -match "monitor_idx") { "gfxcapture: available" } else { "::warning::This FFmpeg build has no gfxcapture; Clipr will fall back to Desktop Duplication" }
+          if ($gfx -match "monitor_idx") { "gfxcapture: available" } else { "::warning::This FFmpeg build has no gfxcapture; Kept will fall back to Desktop Duplication" }
 
       - name: Package
         shell: pwsh
         run: |
-          Copy-Item target/release/clipr.exe dist/
+          Copy-Item target/release/kept.exe dist/
           Copy-Item README.md dist/
-          # licences of the fonts and icons built into clipr.exe
+          # licences of the fonts and icons built into kept.exe
           New-Item -ItemType Directory -Force dist/licenses | Out-Null
           Copy-Item assets/fonts/LICENSE-*.txt dist/licenses/
           @"
-          Clipr $env:TAG
+          Kept $env:TAG
           ==============
-          1. Unzip this folder anywhere (e.g. Documents\Clipr).
-          2. Run clipr.exe. FFmpeg is included next to it, nothing else to install.
+          1. Unzip this folder anywhere (e.g. Documents\Kept).
+          2. Run kept.exe. FFmpeg is included next to it, nothing else to install.
           3. Pick your capture/audio/hotkeys in Settings, then Start replay buffer.
-          4. Optional: in Settings, turn on "Start Clipr when I sign in to Windows" so it
+          4. Optional: in Settings, turn on "Start Kept when I sign in to Windows" so it
              runs in the system tray all the time.
 
           Windows may show a SmartScreen warning because the exe isn't code-signed:
           click "More info" -> "Run anyway".
           "@ | Out-File -Encoding utf8 dist/READ-ME-FIRST.txt
-          Compress-Archive -Path dist/* -DestinationPath "Clipr-$env:TAG-windows.zip"
-          Copy-Item target/release/clipr.exe clipr.exe
-          Get-ChildItem clipr.exe, "Clipr-$env:TAG-windows.zip" | Select-Object Name, Length
+          Compress-Archive -Path dist/* -DestinationPath "Kept-$env:TAG-windows.zip"
+          Copy-Item target/release/kept.exe kept.exe
+          Get-ChildItem kept.exe, "Kept-$env:TAG-windows.zip" | Select-Object Name, Length
 
       - name: Build installer
         shell: pwsh
         run: |
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress | Out-Null }
-          & $iscc /Q "/DAppVersion=$env:VER" "/DSourceDir=$PWD\dist" installer\clipr.iss
+          & $iscc /Q "/DAppVersion=$env:VER" "/DSourceDir=$PWD\dist" installer\kept.iss
           if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed" }
           Get-ChildItem out | Select-Object Name, Length
 
@@ -128,16 +128,16 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.TAG }}
-          name: Clipr ${{ env.TAG }}
+          name: Kept ${{ env.TAG }}
           generate_release_notes: true
           body: |
             **Downloads**
-            - `Clipr-${{ env.TAG }}-setup.exe` (recommended): installs Clipr + FFmpeg for your Windows account (no admin needed), adds a Start menu shortcut and keeps itself up to date.
-            - `Clipr-${{ env.TAG }}-windows.zip`: portable. Unzip and run `clipr.exe`; nothing to install, but no automatic updates.
-            - `clipr.exe`: the app alone, for PCs that already have FFmpeg 8.1+ installed.
+            - `Kept-${{ env.TAG }}-setup.exe` (recommended): installs Kept + FFmpeg for your Windows account (no admin needed), adds a Start menu shortcut and keeps itself up to date.
+            - `Kept-${{ env.TAG }}-windows.zip`: portable. Unzip and run `kept.exe`; nothing to install, but no automatic updates.
+            - `kept.exe`: the app alone, for PCs that already have FFmpeg 8.1+ installed.
 
             Windows may warn that the app is unrecognised (it isn't code-signed): click **More info → Run anyway**.
           files: |
-            out/Clipr-${{ env.TAG }}-setup.exe
-            clipr.exe
-            Clipr-${{ env.TAG }}-windows.zip
+            out/Kept-${{ env.TAG }}-setup.exe
+            kept.exe
+            Kept-${{ env.TAG }}-windows.zip

@@ -1,6 +1,6 @@
 //! Update check against GitHub Releases, and installing an update with the setup program.
 //!
-//! Release builds get their version from the `CLIPR_VERSION` env var set by the release
+//! Release builds get their version from the `KEPT_VERSION` env var set by the release
 //! workflow (the git tag without the "v"); local builds use Cargo's version.
 
 use std::io::{Read, Write};
@@ -9,15 +9,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-pub const REPO: &str = "Kehz/clipr";
+pub const REPO: &str = "Kehz/kept";
 
 pub fn current_version() -> &'static str {
-    option_env!("CLIPR_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
+    option_env!("KEPT_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
 }
 
 /// Built by the release workflow (not a local `cargo run`).
 pub fn is_release_build() -> bool {
-    option_env!("CLIPR_VERSION").is_some()
+    option_env!("KEPT_VERSION").is_some()
 }
 
 /// Installed with the setup program (its uninstaller sits next to the exe), so an update can
@@ -31,7 +31,7 @@ pub struct Release {
     pub tag: String,
     pub version: String,
     pub page: String,
-    /// Download URL and size of `Clipr-vX.Y.Z-setup.exe`, if the release has one.
+    /// Download URL and size of `Kept-vX.Y.Z-setup.exe`, if the release has one.
     pub setup: Option<(String, u64)>,
 }
 
@@ -54,7 +54,7 @@ fn agent(timeout: Option<Duration>) -> ureq::Agent {
     ureq::Agent::config_builder()
         .tls_config(TlsConfig::builder().provider(TlsProvider::NativeTls).root_certs(RootCerts::PlatformVerifier).build())
         .timeout_global(timeout)
-        .user_agent(format!("Clipr/{}", current_version()))
+        .user_agent(format!("Kept/{}", current_version()))
         .build()
         .into()
 }
@@ -78,7 +78,7 @@ struct GhRelease {
     assets: Vec<GhAsset>,
 }
 
-/// The newest published release, if it's newer than this copy of Clipr.
+/// The newest published release, if it's newer than this copy of Kept.
 pub fn check() -> Result<Option<Release>, String> {
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
     let mut resp =
@@ -97,9 +97,9 @@ pub fn check() -> Result<Option<Release>, String> {
 /// Download the setup program to %TEMP%, reporting bytes received in `done`.
 pub fn download(rel: &Release, done: Arc<AtomicU64>, cancel: Arc<AtomicBool>) -> Result<PathBuf, String> {
     let (url, _) = rel.setup.clone().ok_or("This release has no installer to download.")?;
-    let dir = std::env::temp_dir().join("clipr-update");
+    let dir = std::env::temp_dir().join("kept-update");
     let _ = std::fs::create_dir_all(&dir);
-    let path = dir.join(format!("Clipr-{}-setup.exe", rel.tag));
+    let path = dir.join(format!("Kept-{}-setup.exe", rel.tag));
     let part = path.with_extension("part");
     let mut resp = agent(None).get(&url).call().map_err(|e| format!("Download failed: {e}"))?;
     let mut reader = resp.body_mut().with_config().limit(u64::MAX).reader();
@@ -124,12 +124,12 @@ pub fn download(rel: &Release, done: Arc<AtomicU64>, cancel: Arc<AtomicBool>) ->
     Ok(path)
 }
 
-/// Start the installer quietly. It waits for Clipr to quit and installs over it, so the caller
+/// Start the installer quietly. It waits for Kept to quit and installs over it, so the caller
 /// should quit right after this returns Ok.
 ///
-/// Clipr is opened again once the installer is done: a hidden `cmd` runs the installer, waits
-/// for it to finish and then starts the installed exe. (The installer's own "open Clipr after
-/// an update" step didn't reliably bring it back.) If Clipr is already open by then, the second
+/// Kept is opened again once the installer is done: a hidden `cmd` runs the installer, waits
+/// for it to finish and then starts the installed exe. (The installer's own "open Kept after
+/// an update" step didn't reliably bring it back.) If Kept is already open by then, the second
 /// copy just brings the running one to the front. The installer writes a log next to itself.
 pub fn launch_installer(path: &std::path::Path) -> Result<(), String> {
     let args = ["/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/UPDATE=1"];
@@ -138,7 +138,7 @@ pub fn launch_installer(path: &std::path::Path) -> Result<(), String> {
     if let Some(mut cmd) = installer_then_relaunch(path, &args, &log) {
         match cmd.spawn() {
             Ok(_) => {
-                crate::logfile::write(&format!("Installing update from {} (Clipr reopens when it's done)", path.display()), false);
+                crate::logfile::write(&format!("Installing update from {} (Kept reopens when it's done)", path.display()), false);
                 return Ok(());
             }
             Err(e) => crate::logfile::write(&format!("Couldn't start the update helper ({e}); running the installer directly"), true),
@@ -165,8 +165,8 @@ fn installer_then_relaunch(installer: &std::path::Path, args: &[&str], log: &std
     }
     let [installer, log, exe] = paths;
     // /S: cmd drops just the outer pair of quotes. `start "" /wait` waits for the installer
-    // (setup.exe itself waits for the real install to finish); `&` reopens Clipr either way, so a
-    // failed or cancelled update still leaves you with Clipr running.
+    // (setup.exe itself waits for the real install to finish); `&` reopens Kept either way, so a
+    // failed or cancelled update still leaves you with Kept running.
     let line = format!("/D /S /C \"start \"\" /wait \"{installer}\" {} /LOG=\"{log}\" & start \"\" \"{exe}\"\"", args.join(" "));
     let comspec = std::env::var_os("ComSpec").unwrap_or_else(|| "cmd.exe".into());
     let mut cmd = std::process::Command::new(comspec);

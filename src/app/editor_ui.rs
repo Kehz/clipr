@@ -1,9 +1,13 @@
-//! The editor: preview, transport, timeline (drag to select, amber IN/OUT handles), audio and export.
+//! The editor: preview, transport, timeline (drag to select, accent-coloured IN/OUT handles), audio and export.
 
 use super::*;
 use crate::theme::Kind;
 
 const SIDE_W: f32 = 300.0;
+/// Height of the timeline's thumbnails.
+const STRIP_H: u32 = 72;
+/// The closest the timeline zooms in, in seconds across.
+const MIN_VIEW: f64 = 2.0;
 
 impl ClipApp {
     pub(super) fn ui_editor(&mut self, ui: &mut egui::Ui) {
@@ -12,9 +16,9 @@ impl ClipApp {
             let rect = ui.available_rect_before_wrap();
             ui.scope_builder(egui::UiBuilder::new().max_rect(egui::Rect::from_center_size(rect.center(), egui::vec2(240.0, 80.0))), |ui| {
                 ui.vertical_centered(|ui| {
-                    ui.add(egui::Spinner::new().size(28.0).color(theme::MUTED));
+                    ui.add(egui::Spinner::new().size(28.0).color(theme::muted()));
                     ui.add_space(10.0);
-                    ui.label(RichText::new("Opening clip…").size(14.0).color(theme::MUTED));
+                    ui.label(RichText::new("Opening clip…").size(14.0).color(theme::muted()));
                 });
             });
             return;
@@ -30,9 +34,7 @@ impl ClipApp {
         let mut rename_click = false;
         let mut copy_result: Option<PathBuf> = None;
 
-        // ---------------- header: back, title, undo/redo, export
-        let exporting = self.ed.export.lock().unwrap().running;
-        let progress = self.ed.export.lock().unwrap().progress;
+        // ---------------- header: back, title, undo/redo
         ui.horizontal(|ui| {
             if theme::icon_button(ui, icon::BACK, "Back to clips (Esc)", Kind::Grey, true).clicked() {
                 back = true;
@@ -47,14 +49,14 @@ impl ClipApp {
                 ui.horizontal(|ui| {
                     let single = srcs.len() == 1;
                     let r = ui.add(
-                        egui::Label::new(RichText::new(title).font(theme::display(17.0)).color(theme::TEXT)).sense(egui::Sense::click()),
+                        egui::Label::new(RichText::new(title).font(theme::display(17.0)).color(theme::text())).sense(egui::Sense::click()),
                     );
                     if single {
                         if r.on_hover_text("Click to rename").on_hover_cursor(egui::CursorIcon::Text).clicked() {
                             rename_click = true;
                         }
                         if ui
-                            .add(egui::Label::new(RichText::new(icon::PENCIL).size(15.0).color(theme::MUTED)).sense(egui::Sense::click()))
+                            .add(egui::Label::new(RichText::new(icon::PENCIL).size(15.0).color(theme::muted())).sense(egui::Sense::click()))
                             .on_hover_text("Rename this clip")
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .clicked()
@@ -66,7 +68,6 @@ impl ClipApp {
                     }
                 });
                 let i = &srcs[0].info;
-                let tracks = self.ed.tl.audio_tracks().len();
                 let from = if srcs.len() == 1 {
                     // the tags read when the clip was opened: they don't change when it's renamed
                     let tags = crate::thumbs::Tags { game: i.game.clone(), source: i.source.clone() };
@@ -74,25 +75,9 @@ impl ClipApp {
                 } else {
                     String::new()
                 };
-                ui.label(
-                    RichText::new(format!(
-                        "{from}{}×{} · {:.0} fps · {} audio track{} · {}",
-                        i.width,
-                        i.height,
-                        i.fps,
-                        tracks,
-                        if tracks == 1 { "" } else { "s" },
-                        fmt_time(total)
-                    ))
-                    .size(12.0)
-                    .color(theme::MUTED),
-                );
+                ui.label(RichText::new(format!("{from}{}×{} · {:.0} fps", i.width, i.height, i.fps)).size(12.0).color(theme::muted()));
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let label = if exporting { format!("Exporting {:.0}%", progress * 100.0) } else { "Export".to_string() };
-                if theme::button(ui, Some(icon::EXPORT), &label, Kind::Red, !exporting).clicked() {
-                    export_click = true;
-                }
                 if theme::icon_button(ui, icon::REDO, "Redo (Ctrl+Y)", Kind::Dark, self.ed.tl.can_redo()).clicked() {
                     want.push("redo");
                 }
@@ -103,12 +88,19 @@ impl ClipApp {
         });
         // hairline under the editor header
         let y = ui.cursor().top() + 6.0;
-        ui.painter().hline(ui.max_rect().x_range(), y, egui::Stroke::new(1.0, theme::BORDER));
+        ui.painter().hline(ui.max_rect().x_range(), y, egui::Stroke::new(1.0, theme::border()));
         ui.add_space(18.0);
 
-        if back || ui.input(|i| i.key_pressed(egui::Key::Escape)) && self.ed.mark_in.is_none() && self.ed.mark_out.is_none() {
+        // Esc clears the selection first; with nothing selected it goes back to the clips.
+        let dialog_open = self.renaming.is_some() || self.pending_delete.is_some() || self.tray_notice;
+        let esc = !dialog_open && !egui::Popup::is_any_open(ui.ctx()) && ui.input(|i| i.key_pressed(egui::Key::Escape));
+        let selecting = self.ed.mark_in.is_some() || self.ed.mark_out.is_some();
+        if back || esc && !selecting {
             self.go(Tab::Clips);
             return;
+        }
+        if esc {
+            want.push("clear");
         }
 
         let ed = &mut self.ed;
@@ -218,14 +210,15 @@ impl ClipApp {
             if !map.contains_key(&src.file) {
                 map.insert(src.file.clone(), None);
                 let (file, dur, slot) = (src.file.clone(), src.info.duration, ed.thumbs.clone());
+                let (w, h, max_side) = (src.info.width, src.info.height, ui.ctx().input(|i| i.max_texture_side));
                 let (det, ctx) = (self.detect.clone(), ui.ctx().clone());
                 std::thread::spawn(move || {
                     let tools = match det.lock().unwrap().clone() {
                         Some(Ok((t, _))) => t,
                         _ => return,
                     };
-                    let count = (dur.ceil() as u32).clamp(8, 80);
-                    if let Ok(img) = ffmpeg::thumb_strip(&tools, &file, dur, count, 72) {
+                    let count = ffmpeg::strip_count(dur, w, h, STRIP_H, max_side);
+                    if let Ok(img) = ffmpeg::thumb_strip(&tools, &file, dur, count, STRIP_H) {
                         let ci = crate::preview_video::opaque_image(img.width() as usize, img.height() as usize, img.into_raw());
                         slot.lock().unwrap().insert(file, Some(ci));
                         ctx.request_repaint();
@@ -248,12 +241,13 @@ impl ClipApp {
         let mut export_cancel = false;
         let mut open_result: Option<(PathBuf, bool)> = None;
 
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("page_editor").auto_shrink([false, false]).show(ui, |ui| {
             ui.horizontal_top(|ui| {
                 ui.vertical(|ui| {
                     ui.set_width(main_w);
                     // ---- preview
-                    let max_h = (ui.ctx().content_rect().height() - 470.0).clamp(200.0, 560.0);
+                    let max_h =
+                        (ui.ctx().content_rect().height() - if has_overview(ed, total) { 492.0 } else { 470.0 }).clamp(200.0, 560.0);
                     let h = (main_w * 9.0 / 16.0).min(max_h);
                     let (rect, _) = ui.allocate_exact_size(egui::vec2(main_w, h), egui::Sense::hover());
                     ui.painter().rect_filled(rect, 14.0, Color32::BLACK);
@@ -289,7 +283,7 @@ impl ClipApp {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         let (r, resp) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::click());
-                        let fill = if resp.hovered() { Color32::WHITE } else { theme::TEXT };
+                        let fill = if resp.hovered() { theme::accent() } else { theme::text() };
                         ui.painter().circle_filled(r.center(), 20.0, fill);
                         let glyph = if ed.playing { icon::PAUSE } else { icon::PLAY };
                         ui.painter().text(
@@ -297,38 +291,62 @@ impl ClipApp {
                             egui::Align2::CENTER_CENTER,
                             glyph,
                             theme::icon_fill(17.0),
-                            theme::BG,
+                            theme::bg(),
                         );
                         if resp.on_hover_text("Play / pause (Space)").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                             want.push("play");
                         }
                         ui.add_space(4.0);
                         ui.spacing_mut().item_spacing.x = 5.0;
-                        ui.label(RichText::new(fmt_time(ed.playhead)).font(theme::semibold(15.0)).color(theme::TEXT));
-                        ui.label(RichText::new(format!("/ {}", fmt_time(total))).size(15.0).color(theme::MUTED));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| match (ed.mark_in, ed.mark_out) {
-                            (Some(a), Some(b)) => {
-                                ui.label(RichText::new(format!("{:.1} s", (b - a).abs())).font(theme::semibold(13.0)).color(theme::TEXT));
-                                ui.label(
-                                    RichText::new(format!("Selection {} – {} ·", fmt_time(a.min(b)), fmt_time(a.max(b))))
-                                        .size(13.0)
-                                        .color(theme::MUTED),
-                                );
+                        ui.label(RichText::new(fmt_time(ed.playhead)).font(theme::semibold(15.0)).color(theme::text()));
+                        ui.label(RichText::new(format!("/ {}", fmt_time(total))).size(15.0).color(theme::muted()));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            // zoom around the playhead, or the middle when it's out of view
+                            let half = total / ed.zoom / 2.0;
+                            let mid = ed.view_start + half;
+                            let around = if (ed.playhead - mid).abs() <= half { ed.playhead } else { mid };
+                            if theme::button(ui, None, "+", Kind::Grey, ed.zoom < max_zoom(total))
+                                .on_hover_text("Zoom in on the timeline (Ctrl + scroll)")
+                                .clicked()
+                            {
+                                zoom_timeline(ed, total, 2.0, around);
                             }
-                            (Some(a), None) => {
-                                ui.label(
-                                    RichText::new(format!("IN at {} · press O to set OUT", fmt_time(a))).size(13.0).color(theme::MUTED),
-                                );
+                            if theme::button(ui, None, "−", Kind::Grey, ed.zoom > 1.0).on_hover_text("Zoom out (Ctrl + scroll)").clicked()
+                            {
+                                zoom_timeline(ed, total, 0.5, around);
                             }
-                            (None, Some(b)) => {
-                                ui.label(
-                                    RichText::new(format!("OUT at {} · press I to set IN", fmt_time(b))).size(13.0).color(theme::MUTED),
-                                );
+                            ui.add_space(6.0);
+                            if ui.available_width() < 300.0 {
+                                return; // narrow window: no room for the text
                             }
-                            _ => {
-                                ui.label(
-                                    RichText::new("Drag across the timeline to select · I / O set marks").size(13.0).color(theme::MUTED),
-                                );
+                            match (ed.mark_in, ed.mark_out) {
+                                (Some(a), Some(b)) => {
+                                    ui.label(
+                                        RichText::new(format!("{:.1} s", (b - a).abs())).font(theme::semibold(13.0)).color(theme::text()),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!("Selection {} – {} ·", fmt_time(a.min(b)), fmt_time(a.max(b))))
+                                            .size(13.0)
+                                            .color(theme::muted()),
+                                    );
+                                }
+                                (Some(a), None) => {
+                                    ui.label(
+                                        RichText::new(format!("IN at {} · press O to set OUT", fmt_time(a)))
+                                            .size(13.0)
+                                            .color(theme::muted()),
+                                    );
+                                }
+                                (None, Some(b)) => {
+                                    ui.label(
+                                        RichText::new(format!("OUT at {} · press I to set IN", fmt_time(b)))
+                                            .size(13.0)
+                                            .color(theme::muted()),
+                                    );
+                                }
+                                _ => {
+                                    ui.label(RichText::new("Drag to select").size(13.0).color(theme::muted()));
+                                }
                             }
                         });
                     });
@@ -336,7 +354,7 @@ impl ClipApp {
                     // ---- timeline card
                     ui.add_space(10.0);
                     egui::Frame::new()
-                        .fill(theme::SURFACE)
+                        .fill(theme::surface())
                         .corner_radius(14)
                         .inner_margin(egui::Margin { left: 16, right: 16, top: 12, bottom: 14 })
                         .show(ui, |ui| {
@@ -382,59 +400,9 @@ impl ClipApp {
                 // ---------------- sidebar
                 let mut side = |ui: &mut egui::Ui| {
                     ui.set_width(side_w);
-                    // audio
                     let tracks = ed.tl.audio_tracks();
                     ed.volumes.resize(tracks.len(), 1.0);
                     ed.muted_from.resize(tracks.len(), None);
-                    if !tracks.is_empty() {
-                        theme::card(ui, |ui| {
-                            theme::card_title(ui, "Audio");
-                            ui.add_space(2.0);
-                            for (k, name) in tracks.iter().enumerate() {
-                                let muted = ed.volumes[k] <= 0.0;
-                                ui.horizontal(|ui| {
-                                    let kind = if muted { Kind::Red } else { Kind::Grey };
-                                    let r = theme::icon_button(
-                                        ui,
-                                        if muted { icon::SPEAKER_X } else { icon::SPEAKER },
-                                        if muted { "Unmute" } else { "Mute" },
-                                        kind,
-                                        !ed.fast_copy,
-                                    );
-                                    if r.clicked() {
-                                        if muted {
-                                            ed.volumes[k] = ed.muted_from[k].take().filter(|v| *v > 0.0).unwrap_or(1.0);
-                                        } else {
-                                            ed.muted_from[k] = Some(ed.volumes[k]);
-                                            ed.volumes[k] = 0.0;
-                                        }
-                                    }
-                                    ui.vertical(|ui| {
-                                        ui.spacing_mut().item_spacing.y = 2.0;
-                                        let val = if muted {
-                                            RichText::new("Muted").color(theme::RED_TEXT)
-                                        } else {
-                                            RichText::new(format!("{:.0}%", ed.volumes[k] * 100.0)).color(theme::MUTED)
-                                        };
-                                        theme::kv(ui, name, val.size(13.0));
-                                        ui.spacing_mut().slider_width = ui.available_width() - 4.0;
-                                        let mut pct = ed.volumes[k] * 100.0;
-                                        if ui
-                                            .add_enabled(!ed.fast_copy, egui::Slider::new(&mut pct, 0.0..=200.0).show_value(false))
-                                            .changed()
-                                        {
-                                            ed.volumes[k] = pct / 100.0;
-                                            ed.muted_from[k] = None; // a manual change replaces the remembered volume
-                                        }
-                                    });
-                                });
-                            }
-                            if ed.fast_copy {
-                                ui.label(RichText::new("Fast export keeps the audio as it is.").size(12.0).color(theme::MUTED));
-                            }
-                        });
-                        ui.add_space(16.0);
-                    }
 
                     // export
                     theme::card(ui, |ui| {
@@ -464,30 +432,27 @@ impl ClipApp {
                                 ed.fast_copy = false;
                             }
                         }
-                        let src = &ed.tl.sources[0].info;
                         match p {
                             P::Original => {
-                                ui.label(RichText::new("Quality").color(theme::MUTED));
+                                ui.label(RichText::new("Quality").color(theme::muted()));
                                 theme::segmented_on_card(
                                     ui,
                                     &mut ed.quality,
                                     &[(18, "High".into()), (23, "Good".into()), (28, "Small".into())],
                                 );
                             }
-                            P::Discord => {
-                                ui.label(RichText::new("Fits Discord's free 10 MB upload limit.").size(12.0).color(theme::MUTED));
-                            }
+                            P::Discord => {}
                             P::Custom => {
-                                ui.checkbox(&mut ed.fast_copy, "Fast (no re-encode; cuts snap to keyframes)");
+                                ui.checkbox(&mut ed.fast_copy, "Fast (cuts are less exact)");
                                 ui.add_enabled_ui(!ed.fast_copy, |ui| {
                                     ui.horizontal(|ui| {
-                                        ui.label(RichText::new("Target size").color(theme::MUTED));
+                                        ui.label(RichText::new("Target size").color(theme::muted()));
                                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                             ui.add(egui::DragValue::new(&mut ed.custom_mb).range(1.0..=4000.0).suffix(" MB"));
                                         });
                                     });
                                     ui.horizontal(|ui| {
-                                        ui.label(RichText::new("Resolution").color(theme::MUTED));
+                                        ui.label(RichText::new("Resolution").color(theme::muted()));
                                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                             egui::ComboBox::from_id_salt("eh")
                                                 .width(120.0)
@@ -504,7 +469,7 @@ impl ClipApp {
                                         });
                                     });
                                     ui.horizontal(|ui| {
-                                        ui.label(RichText::new("Frame rate").color(theme::MUTED));
+                                        ui.label(RichText::new("Frame rate").color(theme::muted()));
                                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                             egui::ComboBox::from_id_salt("ef")
                                                 .width(120.0)
@@ -523,28 +488,21 @@ impl ClipApp {
                                 });
                             }
                         }
-                        ui.separator();
-                        let height = if ed.height == 0 || ed.fast_copy { src.height } else { ed.height.min(src.height) };
-                        let fps_out = if ed.fps == 0 || ed.fast_copy { src.fps.round() as u32 } else { ed.fps };
-                        theme::kv(ui, "Resolution", format!("{height}p · {fps_out} fps"));
-                        theme::kv(ui, "Format", if ed.fast_copy { "MP4 (original video)" } else { "H.264 MP4" });
-                        // rough estimate from the sources' bitrates
-                        let est_mb: f64 = ed
-                            .tl
-                            .pieces
-                            .iter()
-                            .map(|pc| {
-                                let s = &ed.tl.sources[pc.src].info;
-                                s.size_bytes as f64 / s.duration.max(0.1) * pc.len()
-                            })
-                            .sum::<f64>()
-                            / 1e6;
-                        let est = match ed.preset {
-                            Preset::Mb(m) if !ed.fast_copy => format!("≤ {m:.0} MB"),
-                            Preset::Custom if !ed.fast_copy => format!("≤ {:.0} MB", ed.custom_mb),
-                            _ => format!("≈ {est_mb:.0} MB"),
+                        let size = match ed.preset {
+                            _ if ed.fast_copy => {
+                                // the video is copied as it is, so the clips' own bitrates tell
+                                let mb = ed.tl.pieces.iter().map(|pc| {
+                                    let s = &ed.tl.sources[pc.src].info;
+                                    s.size_bytes as f64 / s.duration.max(0.1) * pc.len() / 1e6
+                                });
+                                Some(format!("≈ {:.0} MB", mb.sum::<f64>().max(1.0)))
+                            }
+                            Preset::Mb(m) => Some(format!("≤ {m:.0} MB")),
+                            _ => None,
                         };
-                        theme::kv(ui, "Estimated size", RichText::new(est).font(theme::semibold(14.0)).color(theme::GREEN));
+                        if let Some(size) = size {
+                            theme::kv(ui, "Size", size);
+                        }
                         if tracks.len() > 1 {
                             ui.add_enabled(!ed.fast_copy, egui::Checkbox::new(&mut ed.separate_tracks, "Keep separate audio tracks"))
                                 .on_hover_text("Track 1 is always the mix; the separate tracks follow it.");
@@ -553,18 +511,20 @@ impl ClipApp {
                         let st = ed.export.lock().unwrap();
                         if st.running {
                             ui.add_space(4.0);
+                            theme::kv(ui, "Exporting", format!("{:.0}%", st.progress * 100.0));
                             ui.horizontal(|ui| {
                                 ui.add(
-                                    egui::ProgressBar::new(st.progress)
-                                        .show_percentage()
-                                        .desired_width(ui.available_width() - 48.0)
-                                        .fill(theme::RED),
+                                    egui::ProgressBar::new(st.progress).desired_width(ui.available_width() - 48.0).fill(theme::accent()),
                                 );
                                 if theme::icon_button(ui, icon::X, "Cancel the export", Kind::Grey, true).clicked() {
                                     export_cancel = true;
                                 }
                             });
                         } else {
+                            ui.add_space(2.0);
+                            if theme::wide_button(ui, icon::EXPORT, "Export").clicked() {
+                                export_click = true;
+                            }
                             match &st.result {
                                 Some(Ok(p)) => {
                                     let size = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
@@ -577,7 +537,7 @@ impl ClipApp {
                                             fmt_size(size)
                                         ))
                                         .size(13.0)
-                                        .color(theme::GREEN),
+                                        .color(theme::accent()),
                                     );
                                     ui.horizontal(|ui| {
                                         if theme::button(ui, Some(icon::PLAY), "Play", Kind::Grey, true).clicked() {
@@ -595,13 +555,64 @@ impl ClipApp {
                                     });
                                 }
                                 Some(Err(e)) => {
-                                    ui.label(RichText::new(format!("{}  Export failed", icon::WARNING)).color(theme::RED_TEXT))
+                                    ui.label(RichText::new(format!("{}  Export failed", icon::WARNING)).color(theme::red_text()))
                                         .on_hover_text(e.as_str());
                                 }
                                 None => {}
                             }
                         }
                     });
+
+                    // audio
+                    if !tracks.is_empty() {
+                        ui.add_space(16.0);
+                        theme::card(ui, |ui| {
+                            theme::card_title(ui, "Audio");
+                            ui.add_space(2.0);
+                            for (k, name) in tracks.iter().enumerate() {
+                                let muted = ed.volumes[k] <= 0.0;
+                                ui.horizontal(|ui| {
+                                    let kind = if muted { Kind::Dark } else { Kind::Grey };
+                                    let r = theme::icon_button(
+                                        ui,
+                                        if muted { icon::SPEAKER_X } else { icon::SPEAKER },
+                                        if muted { "Unmute" } else { "Mute" },
+                                        kind,
+                                        !ed.fast_copy,
+                                    );
+                                    if r.clicked() {
+                                        if muted {
+                                            ed.volumes[k] = ed.muted_from[k].take().filter(|v| *v > 0.0).unwrap_or(1.0);
+                                        } else {
+                                            ed.muted_from[k] = Some(ed.volumes[k]);
+                                            ed.volumes[k] = 0.0;
+                                        }
+                                    }
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 2.0;
+                                        let val = if muted {
+                                            RichText::new("Muted").color(theme::amber())
+                                        } else {
+                                            RichText::new(format!("{:.0}%", ed.volumes[k] * 100.0)).color(theme::muted())
+                                        };
+                                        theme::kv(ui, name, val.size(13.0));
+                                        ui.spacing_mut().slider_width = ui.available_width() - 4.0;
+                                        let mut pct = ed.volumes[k] * 100.0;
+                                        if ui
+                                            .add_enabled(!ed.fast_copy, egui::Slider::new(&mut pct, 0.0..=200.0).show_value(false))
+                                            .changed()
+                                        {
+                                            ed.volumes[k] = pct / 100.0;
+                                            ed.muted_from[k] = None; // a manual change replaces the remembered volume
+                                        }
+                                    });
+                                });
+                            }
+                            if ed.fast_copy {
+                                ui.label(RichText::new("Fast export keeps the audio as it is.").size(12.0).color(theme::muted()));
+                            }
+                        });
+                    }
 
                     // clips on the timeline
                     ui.add_space(16.0);
@@ -622,7 +633,7 @@ impl ClipApp {
                                 ui.label(
                                     RichText::new(format!("{name}  {}–{}", fmt_time(p.start), fmt_time(p.end)))
                                         .size(12.5)
-                                        .color(theme::SUBTLE),
+                                        .color(theme::subtle()),
                                 );
                                 if ed.tl.pieces.len() > 1 {
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -812,7 +823,8 @@ impl ClipApp {
                     Preset::Mb(m) => SizeMode::TargetMb(m),
                     Preset::Custom => SizeMode::TargetMb(ed.custom_mb),
                 },
-                height: if ed.preset == Preset::Custom { ed.height } else { 0 },
+                // never blown up past the source, same as the Export card says
+                height: if ed.preset == Preset::Custom { ed.height.min(ed.tl.sources[0].info.height) } else { 0 },
                 fps: if ed.preset == Preset::Custom { ed.fps } else { 0 },
                 volumes: ed.volumes.clone(),
                 separate_tracks: ed.separate_tracks,
@@ -827,26 +839,126 @@ impl ClipApp {
 }
 
 fn piece_color(src: usize) -> Color32 {
-    [theme::BLUE, theme::AMBER, theme::GREEN, Color32::from_rgb(0xC0, 0x84, 0xFC)][src % 4]
+    // told apart from each other, so the same in every theme
+    [
+        Color32::from_rgb(0x5B, 0x9D, 0xF5),
+        Color32::from_rgb(0xE8, 0xB2, 0x3A),
+        Color32::from_rgb(0x4F, 0xB8, 0x74),
+        Color32::from_rgb(0xB0, 0x78, 0xEE),
+    ][src % 4]
+}
+
+/// How far the timeline zooms in: never below `MIN_VIEW` seconds across.
+fn max_zoom(total: f64) -> f64 {
+    (total / MIN_VIEW).max(1.0)
+}
+
+/// Multiply the zoom by `factor`, keeping the time `around` where it is on screen. 0 = zoom all
+/// the way out.
+fn zoom_timeline(ed: &mut EditorUi, total: f64, factor: f64, around: f64) {
+    let old = total / ed.zoom;
+    ed.zoom = (ed.zoom * factor).clamp(1.0, max_zoom(total));
+    let new = total / ed.zoom;
+    let at = (around - ed.view_start) / old.max(1e-9);
+    ed.view_start = (around - at * new).clamp(0.0, total - new);
+}
+
+/// Zoomed timelines have the overview strip. Long clips always do, as a hint that they can zoom.
+fn has_overview(ed: &EditorUi, total: f64) -> bool {
+    ed.zoom > 1.0 || total > 60.0
+}
+
+/// The strip above a zoomed timeline: which part of the whole is in view. Drag it to move.
+fn overview(ui: &mut egui::Ui, ed: &mut EditorUi, total: f64) {
+    let (full, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 14.0), egui::Sense::click_and_drag());
+    let bar =
+        egui::Rect::from_min_max(egui::pos2(full.left() + 7.0, full.top() + 2.0), egui::pos2(full.right() - 7.0, full.bottom() - 2.0));
+    let x_of = |t: f64| bar.left() + (t / total) as f32 * bar.width();
+    let len = total / ed.zoom;
+    if (resp.dragged() || resp.clicked())
+        && let Some(pos) = resp.interact_pointer_pos()
+    {
+        let t = ((pos.x - bar.left()) / bar.width()) as f64 * total;
+        ed.view_start = (t - len / 2.0).clamp(0.0, total - len);
+    }
+    let p = ui.painter();
+    p.rect_filled(bar, 5.0, theme::bg());
+    if let (Some(a), Some(b)) = (ed.mark_in, ed.mark_out) {
+        let r = egui::Rect::from_x_y_ranges(x_of(a.min(b))..=x_of(a.max(b)), bar.y_range());
+        p.rect_filled(r, 2.0, theme::accent().gamma_multiply(0.35));
+    }
+    let (l, r) = (x_of(ed.view_start), x_of(ed.view_start + len));
+    let mid = ((l + r) / 2.0).clamp(bar.left() + 9.0, bar.right() - 9.0);
+    let half = ((r - l) / 2.0).max(9.0); // always wide enough to grab
+    let view = egui::Rect::from_x_y_ranges((mid - half)..=(mid + half), bar.y_range());
+    let on = resp.hovered() || resp.dragged();
+    p.rect(
+        view,
+        5.0,
+        theme::muted().gamma_multiply(if on { 0.55 } else { 0.35 }),
+        egui::Stroke::new(1.0, theme::muted()),
+        egui::StrokeKind::Inside,
+    );
+    p.vline(x_of(ed.playhead), bar.y_range(), egui::Stroke::new(1.5, theme::text()));
+    resp.on_hover_cursor(egui::CursorIcon::Grab).on_hover_text("The part of the clip shown below. Drag to move.");
 }
 
 /// Ruler + thumbnail track with the selection, handles and playhead. Handles all mouse input.
 fn timeline(ui: &mut egui::Ui, ed: &mut EditorUi, total: f64, want: &mut Vec<&str>) {
+    // Cuts and undo change the length: keep the zoom and view inside it.
+    ed.zoom = ed.zoom.clamp(1.0, max_zoom(total));
+    ed.view_start = ed.view_start.clamp(0.0, total - total / ed.zoom);
+    if has_overview(ed, total) {
+        overview(ui, ed, total);
+    }
     let ruler_h = 18.0;
     let bar_h = 72.0;
     let (full, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ruler_h + 6.0 + bar_h), egui::Sense::click_and_drag());
     let rect =
         egui::Rect::from_min_max(egui::pos2(full.left() + 7.0, full.top() + ruler_h + 6.0), egui::pos2(full.right() - 7.0, full.bottom()));
     let painter = ui.painter_at(full.expand(2.0));
-    let total_f = total.max(0.001);
-    let x_of = |t: f64| rect.left() + (t / total_f) as f32 * rect.width();
-    let t_of = |x: f32| (((x - rect.left()) / rect.width()) as f64 * total).clamp(0.0, total);
+
+    // Ctrl + scroll zooms around the mouse, Shift + scroll moves along the timeline.
+    if let Some(pos) = resp.hover_pos() {
+        let (zoom, pan) = ui.input(|i| (i.zoom_delta() as f64, i.smooth_scroll_delta().x as f64));
+        let len = total / ed.zoom;
+        if zoom != 1.0 {
+            let t = ed.view_start + ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0) as f64 * len;
+            zoom_timeline(ed, total, zoom, t);
+        } else if pan != 0.0 {
+            ed.view_start = (ed.view_start - pan / rect.width() as f64 * len).clamp(0.0, total - len);
+        }
+    }
+    let view_len = (total / ed.zoom).max(0.001);
+    if ed.drag.is_some() && ed.zoom > 1.0 {
+        // dragging past an edge scrolls the timeline, faster the further out
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let over = (pos.x - rect.right()).max(0.0) + (pos.x - rect.left()).min(0.0);
+            if over != 0.0 {
+                let dt = ui.input(|i| i.stable_dt).min(0.05) as f64;
+                let speed = (over as f64 / 40.0).clamp(-3.0, 3.0) * view_len;
+                ed.view_start = (ed.view_start + speed * dt).clamp(0.0, total - view_len);
+                ui.ctx().request_repaint();
+            }
+        }
+    } else if ed.playhead != ed.last_playhead && !(ed.view_start..=ed.view_start + view_len).contains(&ed.playhead) {
+        // the playhead moved out of view (playback, arrow keys, a cut): follow it
+        let lead = if ed.playing { 0.05 } else { 0.5 };
+        ed.view_start = (ed.playhead - view_len * lead).clamp(0.0, total - view_len);
+    }
+    ed.last_playhead = ed.playhead;
+    let start = ed.view_start;
+    let x_of = |t: f64| rect.left() + ((t - start) / view_len * rect.width() as f64) as f32;
+    let t_of = |x: f32| (start + ((x - rect.left()) / rect.width()).clamp(0.0, 1.0) as f64 * view_len).clamp(0.0, total);
+    let in_view = |x: f32| x >= rect.left() - 0.5 && x <= rect.right() + 0.5;
 
     // ruler
-    let steps = [0.5, 1.0, 2.0, 3.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0];
-    let step = steps.iter().copied().find(|s| (s / total_f) as f32 * rect.width() >= 64.0).unwrap_or(1200.0);
-    let mut t = 0.0;
-    while t <= total + 1e-6 {
+    let steps = [0.1, 0.2, 0.5, 1.0, 2.0, 3.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0];
+    let step = steps.iter().copied().find(|s| (s / view_len) as f32 * rect.width() >= 64.0).unwrap_or(1200.0);
+    let first = (start / step - 1e-6).ceil().max(0.0) as u64;
+    let last = ((start + view_len) / step + 1e-6).floor() as u64;
+    for n in first..=last {
+        let t = n as f64 * step;
         let x = x_of(t);
         let label = if step < 1.0 {
             format!("{}:{:04.1}", (t / 60.0) as u64, t % 60.0)
@@ -860,9 +972,8 @@ fn timeline(ui: &mut egui::Ui, ed: &mut EditorUi, total: f64, want: &mut Vec<&st
         } else {
             egui::Align2::CENTER_TOP
         };
-        painter.text(egui::pos2(x, full.top()), anchor, label, theme::regular(11.0), theme::MUTED);
-        painter.line_segment([egui::pos2(x, full.top() + 15.0), egui::pos2(x, rect.top() - 2.0)], egui::Stroke::new(1.0, theme::BORDER2));
-        t += step;
+        painter.text(egui::pos2(x, full.top()), anchor, label, theme::regular(11.0), theme::muted());
+        painter.line_segment([egui::pos2(x, full.top() + 15.0), egui::pos2(x, rect.top() - 2.0)], egui::Stroke::new(1.0, theme::border2()));
     }
 
     // track: thumbnails per piece
@@ -882,8 +993,9 @@ fn timeline(ui: &mut egui::Ui, ed: &mut EditorUi, total: f64, want: &mut Vec<&st
             let count = ((tw as f32 / frame_px).round() as usize).max(1);
             let tile_w = (r.height() * aspect).max(8.0);
             let piece_painter = track_painter.with_clip_rect(r.intersect(rect));
-            let mut x = r.left();
-            while x < r.right() {
+            // start at the first tile that's in view
+            let mut x = r.left() + ((rect.left() - r.left()).max(0.0) / tile_w).floor() * tile_w;
+            while x < r.right().min(rect.right()) {
                 let center_x = (x + tile_w / 2.0).min(r.right());
                 let t_src = p.start + ((center_x - r.left()) / r.width().max(1.0)) as f64 * p.len();
                 let idx = ((t_src / d * count as f64) as usize).min(count - 1);
@@ -898,7 +1010,7 @@ fn timeline(ui: &mut egui::Ui, ed: &mut EditorUi, total: f64, want: &mut Vec<&st
                 x += tile_w;
             }
         } else {
-            track_painter.rect_filled(r, 0.0, theme::RAISED);
+            track_painter.rect_filled(r, 0.0, theme::raised());
         }
         if ed.tl.sources.len() > 1 {
             let strip = egui::Rect::from_x_y_ranges(r.x_range(), (r.bottom() - 3.0)..=r.bottom());
@@ -909,30 +1021,32 @@ fn timeline(ui: &mut egui::Ui, ed: &mut EditorUi, total: f64, want: &mut Vec<&st
         }
     }
 
-    // selection: dim the outside, amber frame + handles
-    let amber = theme::AMBER;
+    // selection: dim the outside, accent-coloured frame + handles
+    let accent = theme::accent();
     if let (Some(a), Some(b)) = (ed.mark_in, ed.mark_out) {
         let (xa, xb) = (x_of(a.min(b)), x_of(a.max(b)));
         track_painter.rect_filled(egui::Rect::from_x_y_ranges(rect.left()..=xa, rect.y_range()), 0.0, theme::scrim(0.72));
         track_painter.rect_filled(egui::Rect::from_x_y_ranges(xb..=rect.right(), rect.y_range()), 0.0, theme::scrim(0.72));
-        painter.rect_stroke(
+        track_painter.rect_stroke(
             egui::Rect::from_x_y_ranges(xa..=xb, rect.y_range()),
             6.0,
-            egui::Stroke::new(3.0, amber),
+            egui::Stroke::new(3.0, accent),
             egui::StrokeKind::Inside,
         );
     }
     for (m, left) in [(ed.mark_in, true), (ed.mark_out, false)] {
-        if let Some(t) = m {
+        if let Some(t) = m
+            && in_view(x_of(t))
+        {
             let x = x_of(t);
             let h = egui::Rect::from_x_y_ranges((x - 7.0)..=(x + 7.0), rect.y_range());
             let cr =
                 if left { egui::CornerRadius { nw: 6, sw: 6, ne: 0, se: 0 } } else { egui::CornerRadius { nw: 0, sw: 0, ne: 6, se: 6 } };
-            painter.rect_filled(h, cr, amber);
-            painter.rect_filled(egui::Rect::from_center_size(h.center(), egui::vec2(2.0, 22.0)), 1.0, theme::BG);
+            painter.rect_filled(h, cr, accent);
+            painter.rect_filled(egui::Rect::from_center_size(h.center(), egui::vec2(2.0, 22.0)), 1.0, theme::bg());
         }
     }
-    painter.rect_stroke(rect, 10.0, egui::Stroke::new(1.0, theme::BORDER2), egui::StrokeKind::Outside);
+    painter.rect_stroke(rect, 10.0, egui::Stroke::new(1.0, theme::border2()), egui::StrokeKind::Outside);
 
     // hover guide
     if let Some(hp) = resp.hover_pos()
@@ -944,21 +1058,23 @@ fn timeline(ui: &mut egui::Ui, ed: &mut EditorUi, total: f64, want: &mut Vec<&st
             egui::Stroke::new(1.0, Color32::from_white_alpha(80)),
         );
         let tag = fmt_time(t_of(hp.x));
-        let g = painter.layout_no_wrap(tag, theme::semibold(11.0), theme::TEXT);
+        let g = painter.layout_no_wrap(tag, theme::semibold(11.0), theme::text());
         let r = egui::Align2::CENTER_BOTTOM.anchor_size(egui::pos2(hp.x, rect.bottom() - 4.0), g.size() + egui::vec2(10.0, 4.0));
         painter.rect_filled(r, 5.0, theme::scrim(0.85));
-        painter.galley(r.min + egui::vec2(5.0, 2.0), g, theme::TEXT);
+        painter.galley(r.min + egui::vec2(5.0, 2.0), g, theme::text());
     }
     // playhead with a knob in the ruler
     let px = x_of(ed.playhead);
-    painter.line_segment([egui::pos2(px, rect.top() - 4.0), egui::pos2(px, rect.bottom())], egui::Stroke::new(2.0, Color32::WHITE));
-    painter.circle_filled(egui::pos2(px, rect.top() - 5.0), 5.0, Color32::WHITE);
+    if in_view(px) {
+        painter.line_segment([egui::pos2(px, rect.top() - 4.0), egui::pos2(px, rect.bottom())], egui::Stroke::new(2.0, theme::text()));
+        painter.circle_filled(egui::pos2(px, rect.top() - 5.0), 5.0, theme::text());
+    }
 
     // Mouse on the timeline:
     //   click                      → move the playhead
     //   drag across the thumbnails → select a region (sets IN/OUT)
     //   drag the playhead / ruler  → scrub
-    //   drag an amber handle       → adjust it
+    //   drag an accent-coloured handle        → adjust it
     if resp.clicked()
         && let Some(pos) = resp.interact_pointer_pos()
     {

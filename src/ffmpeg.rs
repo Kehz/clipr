@@ -53,7 +53,7 @@ impl Tools {
             return Ok(t);
         }
         Err(anyhow!(
-            "FFmpeg not found. Put ffmpeg.exe and ffprobe.exe next to clipr.exe, add them to PATH, \
+            "FFmpeg not found. Put ffmpeg.exe and ffprobe.exe next to kept.exe, add them to PATH, \
              or set the FFmpeg folder in Settings."
         ))
     }
@@ -79,7 +79,7 @@ pub fn quiet(program: &Path) -> Command {
     c
 }
 
-/// Video formats Clipr can record in.
+/// Video formats Kept can record in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Codec {
     /// Plays everywhere (Discord, phones, browsers).
@@ -201,7 +201,7 @@ pub fn mp4_tag_args(encoder: &str) -> Vec<String> {
     }
 }
 
-/// Clipr's own tags, written inside the .mp4 so they stay with the clip when it's renamed or
+/// Kept's own tags, written inside the .mp4 so they stay with the clip when it's renamed or
 /// moved: the game ("genre") and what was captured ("description", e.g. "Monitor 1").
 pub fn clip_tag_args(game: Option<&str>, source: Option<&str>) -> Vec<String> {
     let mut v = Vec::new();
@@ -225,7 +225,7 @@ pub struct MediaInfo {
     /// Title of each audio track (may be empty).
     pub audio_tracks: Vec<String>,
     pub size_bytes: u64,
-    /// The game the clip is from (stored in the file's "genre" tag by Clipr).
+    /// The game the clip is from (stored in the file's "genre" tag by Kept).
     pub game: Option<String>,
     /// What was captured, e.g. "Monitor 1" or "Window" (the file's "description" tag).
     pub source: Option<String>,
@@ -394,6 +394,17 @@ pub fn concat_escape(p: &Path) -> String {
     p.to_string_lossy().replace('\\', "/").replace('\'', "'\\''")
 }
 
+/// How many thumbnails a timeline strip gets: about one a second, but never so many that the
+/// strip (one wide picture) is wider than `max_side`, the widest texture the GPU accepts.
+pub fn strip_count(duration: f64, width: u32, height: u32, h: u32, max_side: usize) -> u32 {
+    let (w, ht) = (width.max(1) as f64, height.max(1) as f64);
+    // FFmpeg turns rotated clips (phones) upright, so allow for either way round.
+    let aspect = (w / ht).max(ht / w);
+    let frame_w = (h as f64 * aspect).ceil() as usize + 2; // FFmpeg rounds to an even width
+    let fits = (max_side / frame_w).max(1) as u32;
+    (duration.ceil() as u32).clamp(8, 80).min(fits)
+}
+
 /// A horizontal strip of `count` thumbnails (each `h` px tall) spread evenly over the file,
 /// for the editor timeline. Only decodes keyframes, so it's quick even for long clips.
 pub fn thumb_strip(tools: &Tools, file: &Path, duration: f64, count: u32, h: u32) -> Result<image::RgbaImage> {
@@ -411,4 +422,21 @@ pub fn thumb_strip(tools: &Tools, file: &Path, duration: f64, count: u32, h: u32
         return Err(anyhow!("couldn't make thumbnails"));
     }
     Ok(image::load_from_memory_with_format(&out.stdout, image::ImageFormat::Png)?.to_rgba8())
+}
+
+#[cfg(test)]
+mod strip_tests {
+    use super::*;
+    #[test]
+    fn strips_fit_in_a_texture() {
+        // a 10-minute 16:9 recording used to give 80 x 128 px = 10240 px and crash the editor
+        for (w, h) in [(1920, 1080), (2560, 1440), (3440, 1440), (5120, 1440), (1080, 1920), (1024, 768)] {
+            for dur in [0.0, 5.0, 30.0, 65.0, 600.0, 7200.0] {
+                let n = strip_count(dur, w, h, 72, 8192);
+                let frame_w = (72.0 * w as f64 / h as f64 / 2.0).round() as u32 * 2;
+                assert!(n >= 1 && n * frame_w <= 8192, "{w}x{h}, {dur} s: {n} x {frame_w}");
+            }
+        }
+        assert_eq!(strip_count(30.0, 1920, 1080, 72, 8192), 30);
+    }
 }

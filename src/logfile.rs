@@ -1,5 +1,5 @@
-//! A plain-text log on disk (%LOCALAPPDATA%\clipr\logs\clipr.log), so problems can be looked
-//! at after the fact. Kept small: when it passes 2 MB it becomes clipr.old.log.
+//! A plain-text log on disk (%LOCALAPPDATA%\kept\logs\kept.log), so problems can be looked
+//! at after the fact. Kept small: when it passes 2 MB it becomes kept.old.log.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -9,18 +9,18 @@ static FILE: Mutex<Option<std::fs::File>> = Mutex::new(None);
 const MAX: u64 = 2 * 1024 * 1024;
 
 pub fn dir() -> PathBuf {
-    dirs::data_local_dir().unwrap_or_else(std::env::temp_dir).join("clipr").join("logs")
+    crate::config::own_folder(&dirs::data_local_dir().unwrap_or_else(std::env::temp_dir), "kept", "clipr").join("logs")
 }
 
 pub fn path() -> PathBuf {
-    dir().join("clipr.log")
+    dir().join("kept.log")
 }
 
 fn open() -> Option<std::fs::File> {
     let p = path();
     let _ = std::fs::create_dir_all(dir());
     if std::fs::metadata(&p).map(|m| m.len() > MAX).unwrap_or(false) {
-        let _ = std::fs::rename(&p, dir().join("clipr.old.log"));
+        let _ = std::fs::rename(&p, dir().join("kept.old.log"));
     }
     std::fs::OpenOptions::new().create(true).append(true).open(p).ok()
 }
@@ -47,7 +47,7 @@ pub fn write(line: &str, error: bool) {
 /// Write crashes to the log too (the release build has no console to print them to).
 ///
 /// A crash on the window's thread (e.g. the GPU driver resetting under the renderer) closes
-/// Clipr, so it is opened again, unless it crashed within a minute of starting (then it would
+/// Kept, so it is opened again, unless it crashed within a minute of starting (then it would
 /// just crash again).
 pub fn install_panic_hook() {
     let started = std::time::Instant::now();

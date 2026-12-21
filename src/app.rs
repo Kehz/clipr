@@ -158,6 +158,12 @@ struct EditorUi {
     thumb_tex: std::collections::HashMap<PathBuf, egui::TextureHandle>,
     /// What the current timeline drag is moving.
     drag: Option<Drag>,
+    /// Timeline zoom: 1 = the whole timeline, 10 = a tenth of it. `view_start` is the time at the
+    /// left edge.
+    zoom: f64,
+    view_start: f64,
+    /// Where the playhead was last frame, to scroll it into view when it moves.
+    last_playhead: f64,
     /// Sound for preview playback (also the playback clock while playing).
     audio: Option<crate::preview_audio::AudioPreview>,
     /// Continuously decoded frames while playing.
@@ -224,7 +230,7 @@ pub struct ClipApp {
     /// Whether "Start with Windows" is on (read from the registry).
     autostart: bool,
     autostart_error: Option<String>,
-    /// Shown once, the first time closing the window sends Clipr to the tray.
+    /// Shown once, the first time closing the window sends Kept to the tray.
     tray_notice: bool,
     // updates
     update: Arc<Mutex<UpdateState>>,
@@ -237,6 +243,10 @@ pub struct ClipApp {
     toast: Option<(PathBuf, Instant)>,
     clip_search: String,
     clip_sort: SortBy,
+    /// Which game's clips the Clips tab shows.
+    clip_game: GameFilter,
+    /// Seconds in the replay being saved, for the in-game pop-up.
+    saving_secs: Option<u32>,
     // auto monitor
     capture_monitor: Option<u32>,
     last_monitor_check: Option<Instant>,
@@ -248,6 +258,8 @@ pub struct ClipApp {
     rec_cfg: Option<Config>,
     /// When a setting last changed, so the buffer restarts only once the user stops fiddling.
     settings_changed_at: Option<Instant>,
+    /// The part of Settings that's showing.
+    settings_tab: settings::SettingsTab,
     /// "Rename clip" dialog: which clip, and the name being typed.
     renaming: Option<(PathBuf, String)>,
     rename_error: Option<String>,
@@ -271,6 +283,15 @@ enum SortBy {
     Largest,
 }
 
+/// The filter buttons above the clips.
+#[derive(Clone, PartialEq)]
+enum GameFilter {
+    All,
+    Game(String),
+    /// Clips with no game stored in them.
+    Other,
+}
+
 /// Low-rate picture of what's being captured, decoded from the replay buffer's newest keyframe.
 struct LivePreview {
     tex: Option<egui::TextureHandle>,
@@ -284,6 +305,7 @@ impl ClipApp {
         let ctx = cc.egui_ctx.clone();
         theme::install(&ctx);
         let cfg = Config::load();
+        theme::apply(&ctx, cfg.theme);
 
         // Recorder events → UI (and wake the UI even when it's minimized).
         let (events_tx, events_rx) = unbounded::<Event>();
@@ -311,7 +333,7 @@ impl ClipApp {
         }
         let hk_manager = GlobalHotKeyManager::new().ok();
 
-        // Tray icon (+ a second copy of Clipr asking us to show ourselves).
+        // Tray icon (+ a second copy of Kept asking us to show ourselves).
         let (tray_tx, tray_rx) = unbounded::<TrayCmd>();
         let tray = Tray::new(tray_tx.clone(), ctx.clone());
         {
@@ -321,7 +343,7 @@ impl ClipApp {
                 ctx.request_repaint();
             });
         }
-        // Keep the startup entry pointing at this exe if Clipr was moved/updated.
+        // Keep the startup entry pointing at this exe if Kept was moved/updated.
         let registered = winutil::autostart_registered();
         let autostart = registered.is_some();
         if autostart && registered != winutil::autostart_command() {
@@ -329,7 +351,7 @@ impl ClipApp {
         }
         let hide_frames = if start_hidden && tray.is_some() { 3 } else { 0 };
 
-        // Look for updates shortly after startup, then twice a day (Clipr can run for days in the tray).
+        // Look for updates shortly after startup, then twice a day (Kept can run for days in the tray).
         let update = Arc::new(Mutex::new(UpdateState::Idle));
         if cfg.check_updates && updater::is_release_build() {
             let (update, ctx) = (update.clone(), ctx.clone());
@@ -364,6 +386,7 @@ impl ClipApp {
             hk_registered: Vec::new(),
             hk_rx,
             capturing_hotkey: None,
+            settings_tab: settings::SettingsTab::Clips,
             hk_error: None,
             windows: Vec::new(),
             monitors: winutil::list_monitors(),
@@ -394,6 +417,9 @@ impl ClipApp {
                 thumbs: Arc::new(Mutex::new(std::collections::HashMap::new())),
                 thumb_tex: std::collections::HashMap::new(),
                 drag: None,
+                zoom: 1.0,
+                view_start: 0.0,
+                last_playhead: 0.0,
                 audio: None,
                 video: None,
                 preset: Preset::Original,
@@ -422,6 +448,8 @@ impl ClipApp {
             toast: None,
             clip_search: String::new(),
             clip_sort: SortBy::Newest,
+            clip_game: GameFilter::All,
+            saving_secs: None,
             capture_monitor: None,
             last_monitor_check: None,
             restart_after_stop: false,
@@ -640,9 +668,27 @@ impl ClipApp {
             Some(r) if !self.auto_stop => {
                 let (name, game) = self.clip_name();
                 r.save_replay(name, game);
+                self.saving_secs = (!self.manual_running()).then_some(r.buffered_secs());
                 self.msg("Saving replay…", false);
             }
-            _ => self.msg("Replay buffer is off; turn it on first.", true),
+            _ => {
+                self.msg("Replay buffer is off; turn it on first.", true);
+                self.nothing_saved("The replay buffer is off");
+            }
+        }
+    }
+
+    /// Tell the player their clip wasn't saved: the lower sound, and the pop-up over the game.
+    fn nothing_saved(&mut self, why: &str) {
+        self.saving_secs = None;
+        winutil::clip_failed_sound();
+        self.game_popup(false, "Nothing saved", why);
+    }
+
+    /// The pop-up over the game. Not while Kept itself is in front: it shows its own message.
+    fn game_popup(&self, ok: bool, title: &str, detail: &str) {
+        if self.cfg.game_popup && !winutil::kept_in_front() {
+            crate::popup::show(ok, title, detail);
         }
     }
 
@@ -741,7 +787,13 @@ impl ClipApp {
             match e {
                 Event::Info(s) if s == "__autostart" => self.start_replay(),
                 Event::Info(s) => self.msg(s, false),
-                Event::Error(s) => self.msg(s, true),
+                Event::Error(s) => {
+                    let save_failed = s.starts_with(crate::recorder::SAVE_FAILED);
+                    self.msg(s, true);
+                    if save_failed {
+                        self.nothing_saved("Open Kept to see what went wrong");
+                    }
+                }
                 Event::Restart(s) => {
                     if self.rec.is_some() && self.stopping.is_none() && !self.restart_after_stop {
                         self.msg(s, false);
@@ -753,6 +805,12 @@ impl ClipApp {
                 }
                 Event::ClipSaved(p) => {
                     winutil::clip_saved_sound();
+                    let name = record::clip_title(&p);
+                    let detail = match self.saving_secs.take() {
+                        Some(n) if n > 0 => format!("{name}, last {n} seconds"),
+                        _ => name,
+                    };
+                    self.game_popup(true, "Clip saved", &detail);
                     self.msg(format!("Saved {}", p.display()), false);
                     self.toast = Some((p.clone(), Instant::now()));
                     self.last_saved = Some(p);
@@ -884,14 +942,13 @@ impl ClipApp {
         if self.update_hidden && matches!(show, Show::Available(_)) {
             return;
         }
-        let accent = theme::BLUE;
-        let frame = egui::Frame::new().fill(theme::SURFACE).inner_margin(egui::Margin::symmetric(28, 6));
+        let accent = theme::accent();
+        let frame = egui::Frame::new().fill(theme::surface()).inner_margin(egui::Margin::symmetric(28, 6));
         egui::Panel::top("update").frame(frame).show(ui, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| match &show {
                 Show::Available(rel) => {
-                    ui.label(RichText::new(format!("Clipr {} is available", rel.version)).strong().color(accent));
-                    ui.label(RichText::new(format!("(you have {})", updater::current_version())).weak());
+                    ui.label(RichText::new(format!("Kept {} is available", rel.version)).strong().color(accent));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button("Later").clicked() {
                             self.update_hidden = true;
@@ -905,7 +962,7 @@ impl ClipApp {
                             let b = if busy {
                                 b.on_disabled_hover_text("Finish your recording first.")
                             } else {
-                                b.on_hover_text("Downloads the update, closes Clipr, installs it and opens the new version.")
+                                b.on_hover_text("Downloads the update, closes Kept, installs it and opens the new version.")
                             };
                             if b.clicked() {
                                 self.start_update();
@@ -921,13 +978,10 @@ impl ClipApp {
                 }
                 Show::Downloading(rel, done) => {
                     let total = rel.setup.as_ref().map(|s| s.1).unwrap_or(0).max(1);
-                    ui.label(format!("Downloading Clipr {}…", rel.version));
+                    ui.label(format!("Downloading Kept {}…", rel.version));
                     let frac = (*done as f32 / total as f32).clamp(0.0, 1.0);
-                    ui.add(egui::ProgressBar::new(frac).desired_width(220.0).text(format!(
-                        "{:.0} / {:.0} MB",
-                        *done as f64 / 1e6,
-                        total as f64 / 1e6
-                    )));
+                    ui.add(egui::ProgressBar::new(frac).desired_width(220.0));
+                    ui.label(RichText::new(format!("{:.0} / {:.0} MB", *done as f64 / 1e6, total as f64 / 1e6)).color(theme::muted()));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button("Cancel").clicked()
                             && let UpdateState::Downloading { cancel, .. } = &*self.update.lock().unwrap()
@@ -937,7 +991,7 @@ impl ClipApp {
                     });
                 }
                 Show::Failed(e) => {
-                    ui.label(RichText::new(format!("Update: {e}")).color(Color32::from_rgb(235, 110, 110)));
+                    ui.label(RichText::new(format!("Update: {e}")).color(theme::red_text()));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button("Dismiss").clicked() {
                             self.update_hidden = true;
@@ -955,6 +1009,7 @@ impl ClipApp {
         if t == Tab::Clips {
             self.refresh_clips();
         }
+        self.cancel_hotkey_capture();
         if t != Tab::Editor {
             self.ed.playing = false;
             self.ed.audio = None;
@@ -965,12 +1020,12 @@ impl ClipApp {
 
     /// Navigation rail on the left: logo, Record and Clips, Settings at the bottom.
     fn ui_nav_rail(&mut self, ui: &mut egui::Ui) {
-        let frame = egui::Frame::new().fill(theme::SURFACE).inner_margin(egui::Margin { left: 16, right: 16, top: 18, bottom: 20 });
+        let frame = egui::Frame::new().fill(theme::surface()).inner_margin(egui::Margin { left: 16, right: 16, top: 18, bottom: 20 });
         let current = if self.tab == Tab::Editor { Tab::Clips } else { self.tab };
         let mut go_to: Option<Tab> = None;
         egui::Panel::left("nav").frame(frame).exact_size(72.0).resizable(false).show(ui, |ui| {
             ui.vertical_centered(|ui| {
-                theme::logo(ui, 36.0).on_hover_text(format!("Clipr {}", updater::current_version()));
+                theme::logo(ui, 36.0).on_hover_text(format!("Kept {}", updater::current_version()));
                 ui.add_space(26.0);
                 for (tab, glyph, tip) in [(Tab::Record, icon::NAV_RECORD, "Record"), (Tab::Clips, icon::NAV_CLIPS, "Clips")] {
                     if nav_button(ui, glyph, theme::icon_bold(23.0), tip, current == tab).clicked() {
@@ -994,7 +1049,7 @@ impl ClipApp {
 
     /// Page title and the capture status on the right.
     fn ui_top_bar(&mut self, ui: &mut egui::Ui) {
-        let frame = egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin { left: 28, right: 28, top: 0, bottom: 0 });
+        let frame = egui::Frame::new().fill(theme::bg()).inner_margin(egui::Margin { left: 28, right: 28, top: 0, bottom: 0 });
         let resp = egui::Panel::top("top").frame(frame).exact_size(72.0).show(ui, |ui| {
             ui.horizontal_centered(|ui| {
                 let title = match self.tab {
@@ -1003,15 +1058,15 @@ impl ClipApp {
                     Tab::Editor => "Edit clip",
                     Tab::Settings => "Settings",
                 };
-                ui.label(RichText::new(title).font(theme::display(22.0)).color(theme::TEXT));
+                ui.label(RichText::new(title).font(theme::display(22.0)).color(theme::text()));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if self.manual_running() {
                         let secs = self.rec_started.map(|t| t.elapsed().as_secs()).unwrap_or(0);
                         theme::pill(
                             ui,
                             &format!("REC {}:{:02}", secs / 60, secs % 60),
-                            theme::RED_TEXT,
-                            theme::RED.gamma_multiply(0.18),
+                            theme::red_text(),
+                            theme::red().gamma_multiply(0.18),
                             true,
                         );
                         // redraw just in time for the timer's next second, not continuously
@@ -1022,33 +1077,40 @@ impl ClipApp {
                         theme::pill(
                             ui,
                             &format!("Buffer on · {} s", self.cfg.replay_seconds),
-                            theme::GREEN,
-                            theme::GREEN.gamma_multiply(0.14),
+                            theme::accent(),
+                            theme::accent().gamma_multiply(0.14),
                             true,
                         );
-                    } else if !self.manual_running() {
-                        theme::pill(ui, "Idle", theme::MUTED, theme::SURFACE, true);
                     }
                 });
             });
         });
         // hairline under the header
         let r = resp.response.rect;
-        ui.painter().hline(r.x_range(), r.bottom(), egui::Stroke::new(1.0, theme::BORDER));
+        ui.painter().hline(r.x_range(), r.bottom(), egui::Stroke::new(1.0, theme::border()));
     }
 
-    /// One quiet line at the bottom with the latest message.
+    /// One quiet line at the bottom with the latest message. Errors stay; the rest fades out of
+    /// the way after a few seconds.
     fn ui_status_bar(&mut self, ui: &mut egui::Ui) {
-        let frame = egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::symmetric(28, 6));
+        let frame = egui::Frame::new().fill(theme::bg()).inner_margin(egui::Margin::symmetric(28, 6));
         egui::Panel::bottom("status").frame(frame).show(ui, |ui| {
             ui.horizontal(|ui| {
-                let (text, col) = match self.log.last() {
-                    Some((_, m, true)) => (m.lines().next().unwrap_or("").to_string(), theme::RED_TEXT),
-                    Some((_, m, false)) => (m.lines().next().unwrap_or("").to_string(), theme::MUTED),
-                    None => ("Ready.".to_string(), theme::MUTED),
+                const SHOWN: Duration = Duration::from_secs(8);
+                let last = self.log.last().filter(|(t, _, err)| *err || t.elapsed() < SHOWN);
+                if let Some((t, _, false)) = last {
+                    ui.ctx().request_repaint_after(SHOWN.saturating_sub(t.elapsed()));
+                }
+                let (text, col) = match last {
+                    Some((_, m, true)) => (m.lines().next().unwrap_or("").to_string(), theme::red_text()),
+                    Some((_, m, false)) => (m.lines().next().unwrap_or("").to_string(), theme::muted()),
+                    None => (" ".to_string(), theme::muted()), // keeps the line's height
                 };
-                let full = self.log.last().map(|l| l.1.clone()).unwrap_or_default();
-                ui.add(egui::Label::new(RichText::new(text).size(12.0).color(col)).truncate()).on_hover_text(full);
+                let full = last.map(|l| l.1.clone());
+                let r = ui.add(egui::Label::new(RichText::new(text).size(12.0).color(col)).truncate());
+                if let Some(full) = full {
+                    r.on_hover_text(full);
+                }
             });
         });
     }
@@ -1071,8 +1133,8 @@ impl ClipApp {
             .order(egui::Order::Foreground)
             .show(ui.ctx(), |ui| {
                 egui::Frame::new()
-                    .fill(theme::SURFACE2)
-                    .stroke(egui::Stroke::new(1.0, theme::BORDER2))
+                    .fill(theme::surface2())
+                    .stroke(egui::Stroke::new(1.0, theme::border2()))
                     .corner_radius(14)
                     .inner_margin(egui::Margin { left: 10, right: 14, top: 10, bottom: 10 })
                     .shadow(egui::Shadow { offset: [0, 12], blur: 32, spread: 0, color: egui::Color32::from_black_alpha(115) })
@@ -1084,7 +1146,7 @@ impl ClipApp {
                                 }
                                 None => {
                                     let (r, _) = ui.allocate_exact_size(egui::vec2(72.0, 40.0), egui::Sense::hover());
-                                    ui.painter().rect_filled(r, 8.0, theme::RAISED);
+                                    ui.painter().rect_filled(r, 8.0, theme::raised());
                                 }
                             }
                             ui.vertical(|ui| {
@@ -1092,19 +1154,19 @@ impl ClipApp {
                                 ui.label(
                                     RichText::new(format!("{}  Clip saved", icon::CHECK_CIRCLE))
                                         .font(theme::semibold(14.0))
-                                        .color(theme::TEXT),
+                                        .color(theme::text()),
                                 );
                                 let dur = self.thumbs.get(ui.ctx(), &path).map(|(_, d)| fmt_duration(d)).unwrap_or_default();
                                 ui.label(
                                     RichText::new(format!("{dur}{}{}", if dur.is_empty() { "" } else { " · " }, fmt_size(size)))
                                         .size(12.0)
-                                        .color(theme::MUTED),
+                                        .color(theme::muted()),
                                 );
                             });
                             ui.add_space(10.0);
                             if ui
                                 .add(
-                                    egui::Label::new(RichText::new("Copy").font(theme::semibold(13.0)).color(theme::TEXT))
+                                    egui::Label::new(RichText::new("Copy").font(theme::semibold(13.0)).color(theme::text()))
                                         .sense(egui::Sense::click()),
                                 )
                                 .on_hover_text("Copy the clip")
@@ -1115,7 +1177,7 @@ impl ClipApp {
                             }
                             if ui
                                 .add(
-                                    egui::Label::new(RichText::new("Edit").font(theme::semibold(13.0)).color(theme::RED_TEXT))
+                                    egui::Label::new(RichText::new("Edit").font(theme::semibold(13.0)).color(theme::accent()))
                                         .sense(egui::Sense::click()),
                                 )
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -1124,7 +1186,7 @@ impl ClipApp {
                                 edit = true;
                             }
                             if ui
-                                .add(egui::Label::new(RichText::new(icon::X).size(14.0).color(theme::MUTED)).sense(egui::Sense::click()))
+                                .add(egui::Label::new(RichText::new(icon::X).size(14.0).color(theme::muted())).sense(egui::Sense::click()))
                                 .clicked()
                             {
                                 close = true;
@@ -1148,24 +1210,17 @@ impl ClipApp {
             return;
         }
         let mut choice = None;
-        egui::Modal::new(egui::Id::unique("tray_notice")).show(ui.ctx(), |ui| {
+        theme::dialog(ui, "tray_notice", |ui| {
             ui.set_width(380.0);
-            ui.heading("Keep Clipr running?");
+            ui.heading("Keep running in the tray?");
             ui.add_space(6.0);
-            ui.label(
-                "Clipr can keep running in the system tray when you close the window, so your hotkeys and replay buffer keep working.",
-            );
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new("Click the tray icon to open Clipr again, or right-click it to quit. You can change this in Settings.")
-                    .weak(),
-            );
+            ui.label("Your hotkeys and replay buffer keep working while it's in the tray. Right-click the tray icon to quit.");
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                if ui.button(RichText::new("Keep running in the tray").strong()).clicked() {
+                if theme::button(ui, None, "Keep running in the tray", theme::Kind::Accent, true).clicked() {
                     choice = Some(true);
                 }
-                if ui.button("Quit Clipr").clicked() {
+                if theme::button(ui, None, "Quit Kept", theme::Kind::Grey, true).clicked() {
                     choice = Some(false);
                 }
             });
@@ -1222,7 +1277,7 @@ impl ClipApp {
         self.ed.audio = None;
         self.ed.video = None;
         std::fs::rename(old, &new).map_err(|e| format!("Couldn't rename: {e}. Is the clip open in another program?"))?;
-        self.thumbs.forget(old);
+        self.thumbs.renamed(old, &new);
         for s in self.ed.tl.sources.iter_mut().filter(|s| s.file == old) {
             s.file = new.clone();
         }
@@ -1256,9 +1311,9 @@ impl ClipApp {
     fn ui_rename(&mut self, ui: &mut egui::Ui) {
         let Some((path, mut text)) = self.renaming.clone() else { return };
         let mut choice: Option<bool> = None;
-        let modal = egui::Modal::new(egui::Id::unique("rename_clip")).show(ui.ctx(), |ui| {
+        let modal = theme::dialog(ui, "rename_clip", |ui| {
             ui.set_width(420.0);
-            ui.label(RichText::new("Rename clip").font(theme::display(20.0)).color(theme::TEXT));
+            ui.label(RichText::new("Rename clip").font(theme::display(20.0)).color(theme::text()));
             ui.add_space(6.0);
             let r = ui
                 .add(egui::TextEdit::singleline(&mut text).desired_width(f32::INFINITY).hint_text("Clip name").font(theme::regular(15.0)));
@@ -1269,23 +1324,12 @@ impl ClipApp {
                 choice = Some(true);
             }
             let preview = winutil::file_safe_name(&text);
-            let c = record::parse_clip_name(&path);
-            let stamp = c.when.map(|w| w.format("_%Y-%m-%d_%H-%M-%S").to_string()).unwrap_or_default();
-            ui.label(
-                RichText::new(format!(
-                    "File: {}{stamp}{}.mp4",
-                    if preview.is_empty() { "…" } else { &preview },
-                    if c.edited { "_edit" } else { "" }
-                ))
-                .size(12.0)
-                .color(theme::MUTED),
-            );
             if let Some(e) = &self.rename_error {
-                ui.label(RichText::new(e).color(theme::RED_TEXT));
+                ui.label(RichText::new(e).color(theme::red_text()));
             }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if theme::button(ui, Some(icon::CHECK), "Rename", theme::Kind::Red, !preview.is_empty()).clicked() {
+                if theme::button(ui, Some(icon::CHECK), "Rename", theme::Kind::Accent, !preview.is_empty()).clicked() {
                     choice = Some(true);
                 }
                 if theme::button(ui, None, "Cancel", theme::Kind::Grey, true).clicked() {
@@ -1387,6 +1431,8 @@ impl ClipApp {
         if !append {
             self.ed.tl = Timeline::default();
             self.ed.playhead = 0.0;
+            self.ed.zoom = 1.0;
+            self.ed.view_start = 0.0;
             self.ed.mark_in = None;
             self.ed.mark_out = None;
             self.ed.texture = None;
@@ -1505,23 +1551,23 @@ fn renamed_path(old: &Path, new_name: &str) -> Result<PathBuf, String> {
     Ok(old.with_file_name(format!("{name}{stamp}{}.{ext}", if parsed.edited { "_edit" } else { "" })))
 }
 
-/// Icon button in the navigation rail. The current page gets a raised tile and a red marker.
+/// Icon button in the navigation rail. The current page gets a raised tile and an accent-coloured marker.
 fn nav_button(ui: &mut egui::Ui, glyph: &str, font: egui::FontId, tip: &str, on: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(44.0, 44.0), egui::Sense::click());
     let p = ui.painter();
     if on {
-        p.rect_filled(rect, 10.0, theme::RAISED);
+        p.rect_filled(rect, 10.0, theme::raised());
         // marker on the rail's left edge
         let x = ui.max_rect().left() - 16.0;
         p.rect_filled(
             egui::Rect::from_min_max(egui::pos2(x, rect.top() + 10.0), egui::pos2(x + 3.0, rect.bottom() - 10.0)),
             2.0,
-            theme::RED,
+            theme::accent(),
         );
     } else if resp.hovered() {
-        p.rect_filled(rect, 10.0, theme::SURFACE2);
+        p.rect_filled(rect, 10.0, theme::surface2());
     }
-    let col = if on || resp.hovered() { Color32::from_rgb(0xF5, 0xF5, 0xF5) } else { theme::MUTED };
+    let col = if on || resp.hovered() { theme::text() } else { theme::muted() };
     p.text(rect.center(), egui::Align2::CENTER_CENTER, glyph, font, col);
     resp.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand)
 }
@@ -1561,10 +1607,10 @@ impl eframe::App for ClipApp {
         self.handle_events();
 
         // With G-SYNC / FreeSync on for windowed apps, the monitor refreshes only as often as the
-        // focused window draws. Clipr only redraws when something changes, so once the cursor left
+        // focused window draws. Kept only redraws when something changes, so once the cursor left
         // its window the whole screen (cursor included) dropped to a few frames a second. While
-        // Clipr has focus, keep drawing every refresh so the display stays at full rate. It stops
-        // as soon as another window (like a game) has focus, or Clipr is minimized or in the tray.
+        // Kept has focus, keep drawing every refresh so the display stays at full rate. It stops
+        // as soon as another window (like a game) has focus, or Kept is minimized or in the tray.
         let (focused, minimized) = ui.ctx().input(|i| (i.viewport().focused, i.viewport().minimized));
         if focused == Some(true) && minimized != Some(true) {
             ui.ctx().request_repaint();
@@ -1577,13 +1623,13 @@ impl eframe::App for ClipApp {
             self.ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             self.ctx.request_repaint();
         }
-        // Closing the window keeps Clipr running in the tray (hotkeys keep working).
+        // Closing the window keeps Kept running in the tray (hotkeys keep working).
         if self.tray.is_some() && self.cfg.close_to_tray && ui.ctx().input(|i| i.viewport().close_requested()) {
             self.ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             if self.cfg.tray_tip_shown {
                 self.hide_to_tray();
             } else {
-                // First time: explain where Clipr went instead of silently vanishing.
+                // First time: explain where Kept went instead of silently vanishing.
                 self.tray_notice = true;
             }
         }
@@ -1613,7 +1659,7 @@ impl eframe::App for ClipApp {
             None => 1.0,
         };
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin { left: 28, right: 28, top: 22, bottom: 12 }))
+            .frame(egui::Frame::new().fill(theme::bg()).inner_margin(egui::Margin { left: 28, right: 28, top: 22, bottom: 12 }))
             .show(ui, |ui| {
                 if fade < 1.0 {
                     ui.multiply_opacity(fade);
@@ -1668,6 +1714,8 @@ fn capture_settings(c: &Config) -> Config {
         check_updates: d.check_updates,
         auto_monitor: d.auto_monitor,
         name_clips_after_game: d.name_clips_after_game,
+        game_popup: d.game_popup,
+        theme: d.theme,
         hotkey_save_replay: d.hotkey_save_replay,
         hotkey_toggle_record: d.hotkey_toggle_record,
         hotkey_toggle_replay: d.hotkey_toggle_replay,

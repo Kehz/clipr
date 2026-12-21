@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CaptureTarget {
@@ -56,9 +56,9 @@ pub struct Config {
 
     pub replay_seconds: u32,
     pub start_replay_on_launch: bool,
-    /// Closing the window hides Clipr to the system tray instead of quitting.
+    /// Closing the window hides Kept to the system tray instead of quitting.
     pub close_to_tray: bool,
-    /// The "Clipr keeps running in the tray" explanation has been shown.
+    /// The "Kept keeps running in the tray" explanation has been shown.
     pub tray_tip_shown: bool,
     /// Look for a newer release on GitHub at startup (and twice a day while running).
     pub check_updates: bool,
@@ -66,15 +66,26 @@ pub struct Config {
     pub auto_monitor: bool,
     /// Start clip file names with the game's name instead of "Replay"/"Recording".
     pub name_clips_after_game: bool,
+    /// Show a small pop-up over the game when a clip is saved, or couldn't be.
+    pub game_popup: bool,
+    /// Colours of the app.
+    pub theme: crate::theme::Theme,
 
     pub hotkey_save_replay: String,
     pub hotkey_toggle_record: String,
     pub hotkey_toggle_replay: String,
 }
 
+/// Kept's folder inside `base`. The app was called Clipr up to 0.9: a folder from back then stays
+/// in use, so settings, logs and clips are where they were.
+pub fn own_folder(base: &Path, name: &str, old_name: &str) -> PathBuf {
+    let old = base.join(old_name);
+    if old.is_dir() { old } else { base.join(name) }
+}
+
 impl Default for Config {
     fn default() -> Self {
-        let output_dir = dirs::video_dir().unwrap_or_else(|| PathBuf::from(".")).join("Clipr");
+        let output_dir = own_folder(&dirs::video_dir().unwrap_or_else(|| PathBuf::from(".")), "Kept", "Clipr");
         Self {
             ffmpeg_dir: String::new(),
             output_dir,
@@ -103,6 +114,8 @@ impl Default for Config {
             check_updates: true,
             auto_monitor: false,
             name_clips_after_game: true,
+            game_popup: true,
+            theme: Default::default(),
             hotkey_save_replay: "Ctrl+Shift+F10".into(),
             hotkey_toggle_record: "Ctrl+Shift+F9".into(),
             hotkey_toggle_replay: "Ctrl+Shift+F11".into(),
@@ -112,7 +125,7 @@ impl Default for Config {
 
 impl Config {
     fn path() -> PathBuf {
-        dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("clipr").join("config.json")
+        own_folder(&dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")), "kept", "clipr").join("config.json")
     }
 
     pub fn load() -> Self {
@@ -131,6 +144,22 @@ impl Config {
 
     /// Where replay-buffer segments live while recording.
     pub fn temp_dir(&self) -> PathBuf {
-        std::env::temp_dir().join("clipr-buffer")
+        std::env::temp_dir().join("kept-buffer")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Settings, logs and clips from when the app was called Clipr stay in use.
+    #[test]
+    fn keeps_the_old_folder() {
+        let base = std::env::temp_dir().join(format!("kept_folder_test_{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        assert_eq!(own_folder(&base, "kept", "clipr"), base.join("kept"));
+        std::fs::create_dir(base.join("clipr")).unwrap();
+        assert_eq!(own_folder(&base, "kept", "clipr"), base.join("clipr"));
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }

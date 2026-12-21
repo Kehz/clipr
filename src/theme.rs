@@ -1,34 +1,252 @@
-//! Clipr's look: colours, fonts (Inter + Space Grotesk), Phosphor icons and the small custom
+//! Kept's look: colours, fonts (Inter + Space Grotesk), Phosphor icons and the small custom
 //! widgets the screens are built from.
 
 use eframe::egui::{
     self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, Pos2, Rect, Response, RichText, Sense, Stroke, Ui,
     Vec2, epaint::text::FontTweak, epaint::text::VariationCoords,
 };
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 // ------------------------------------------------------------------ colours
+//
+// The dark themes share the same steps of lightness and strength and only differ in hue, so
+// they feel related. The accent also means "all good"; red is kept for recording, deleting
+// and errors.
 
-pub const BG: Color32 = Color32::from_rgb(0x0D, 0x0E, 0x12);
-pub const SURFACE: Color32 = Color32::from_rgb(0x15, 0x17, 0x1D);
-pub const SURFACE2: Color32 = Color32::from_rgb(0x1C, 0x1F, 0x26);
-pub const RAISED: Color32 = Color32::from_rgb(0x26, 0x2A, 0x33);
-pub const RAISED_HOVER: Color32 = Color32::from_rgb(0x30, 0x35, 0x40);
-pub const BORDER: Color32 = Color32::from_rgb(0x22, 0x25, 0x2D);
-pub const BORDER2: Color32 = Color32::from_rgb(0x2A, 0x2E, 0x37);
-pub const TEXT: Color32 = Color32::from_rgb(0xEC, 0xEE, 0xF2);
-pub const MUTED: Color32 = Color32::from_rgb(0x9A, 0xA1, 0xAD);
-pub const SUBTLE: Color32 = Color32::from_rgb(0xC3, 0xC8, 0xD1);
-pub const RED: Color32 = Color32::from_rgb(0xFF, 0x4F, 0x45);
-pub const RED_HOVER: Color32 = Color32::from_rgb(0xFF, 0x66, 0x5D);
-pub const RED_TEXT: Color32 = Color32::from_rgb(0xFF, 0x7A, 0x72);
-pub const GREEN: Color32 = Color32::from_rgb(0x34, 0xD3, 0x99);
-pub const AMBER: Color32 = Color32::from_rgb(0xFF, 0xB0, 0x20);
-pub const BLUE: Color32 = Color32::from_rgb(0x6A, 0xA8, 0xFF);
+macro_rules! palette {
+    ($($(#[$doc:meta])* $name:ident),* $(,)?) => {
+        struct Palette { dark: bool, $($name: Color32),* }
+        $($(#[$doc])* pub fn $name() -> Color32 { current().$name })*
+    };
+}
 
-/// Translucent dark used for badges drawn on top of pictures.
+palette! {
+    /// The window.
+    bg,
+    /// Cards and the navigation rail.
+    surface,
+    /// Tracks and text boxes on a card.
+    input,
+    /// Dialogs, menus and hovered cards.
+    surface2,
+    /// Buttons and selected tabs.
+    raised,
+    raised_hover,
+    border,
+    border2,
+    /// Pressed buttons, and the outline of hovered ones.
+    pressed,
+    /// Placeholder icons and disabled text.
+    disabled,
+    text,
+    muted,
+    subtle,
+    /// The main action, selections, sliders, "all good" messages and the logo.
+    accent,
+    accent_hover,
+    /// Text and icons on `accent`.
+    on_accent,
+    /// Red: a running recording, deleting and errors. Close to the same in every theme.
+    red,
+    red_text,
+    /// Red behind white text.
+    red_fill,
+    red_fill_hover,
+    /// Warnings, such as a muted microphone.
+    amber,
+    blue,
+}
+
+const fn hex(v: u32) -> Color32 {
+    Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "String")]
+pub enum Theme {
+    #[default]
+    Petrol,
+    Ember,
+    Moss,
+    Dusk,
+    Daylight,
+}
+
+impl Theme {
+    pub const ALL: [Theme; 5] = [Theme::Petrol, Theme::Ember, Theme::Moss, Theme::Dusk, Theme::Daylight];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Theme::Petrol => "Petrol",
+            Theme::Ember => "Ember",
+            Theme::Moss => "Moss",
+            Theme::Dusk => "Dusk",
+            Theme::Daylight => "Daylight",
+        }
+    }
+
+    fn palette(self) -> &'static Palette {
+        &PALETTES[self as usize]
+    }
+}
+
+/// A name this version doesn't know becomes the default, instead of failing the whole settings file.
+impl From<String> for Theme {
+    fn from(name: String) -> Self {
+        Theme::ALL.into_iter().find(|t| t.name() == name).unwrap_or_default()
+    }
+}
+
+/// In the order of `Theme`.
+static PALETTES: [Palette; 5] = [
+    // Petrol
+    Palette {
+        dark: true,
+        bg: hex(0x081416),
+        surface: hex(0x102023),
+        input: hex(0x0C1A1C),
+        surface2: hex(0x15292D),
+        raised: hex(0x1A3237),
+        raised_hover: hex(0x244147),
+        border: hex(0x162A2E),
+        border2: hex(0x254248),
+        pressed: hex(0x2F5157),
+        disabled: hex(0x587176),
+        text: hex(0xE6F1F3),
+        muted: hex(0x94ADB2),
+        subtle: hex(0xC1D1D4),
+        accent: hex(0x7EDFD2),
+        accent_hover: hex(0xA3EDE3),
+        on_accent: hex(0x061F1C),
+        red: hex(0xFF5F57),
+        red_text: hex(0xFF867F),
+        red_fill: hex(0xD5322F),
+        red_fill_hover: hex(0xE04541),
+        amber: hex(0xEBCF7A),
+        blue: hex(0x8ABCFF),
+    },
+    // Ember
+    Palette {
+        dark: true,
+        bg: hex(0x171009),
+        surface: hex(0x251B12),
+        input: hex(0x1E150E),
+        surface2: hex(0x2F2218),
+        raised: hex(0x392A1E),
+        raised_hover: hex(0x4A3828),
+        border: hex(0x302419),
+        border2: hex(0x4B3929),
+        pressed: hex(0x5B4633),
+        disabled: hex(0x79685A),
+        text: hex(0xF5EDE6),
+        muted: hex(0xB6A496),
+        subtle: hex(0xD7CBC2),
+        accent: hex(0xF4BF87),
+        accent_hover: hex(0xFED4A7),
+        on_accent: hex(0x241809),
+        red: hex(0xFF5F57),
+        red_text: hex(0xFF867F),
+        red_fill: hex(0xD5322F),
+        red_fill_hover: hex(0xE04541),
+        amber: hex(0xEBCF7A),
+        blue: hex(0x8ABCFF),
+    },
+    // Moss
+    Palette {
+        dark: true,
+        bg: hex(0x0C140D),
+        surface: hex(0x162017),
+        input: hex(0x111A12),
+        surface2: hex(0x1C291E),
+        raised: hex(0x233226),
+        raised_hover: hex(0x2E4132),
+        border: hex(0x1D2A1F),
+        border2: hex(0x2F4333),
+        pressed: hex(0x3A513F),
+        disabled: hex(0x607163),
+        text: hex(0xE9F1EA),
+        muted: hex(0x9BAD9E),
+        subtle: hex(0xC6D1C8),
+        accent: hex(0xB0D8A2),
+        accent_hover: hex(0xC7E8BC),
+        on_accent: hex(0x131E0F),
+        red: hex(0xFF5F57),
+        red_text: hex(0xFF867F),
+        red_fill: hex(0xD5322F),
+        red_fill_hover: hex(0xE04541),
+        amber: hex(0xEBCF7A),
+        blue: hex(0x8ABCFF),
+    },
+    // Dusk
+    Palette {
+        dark: true,
+        bg: hex(0x111019),
+        surface: hex(0x1C1B27),
+        input: hex(0x171620),
+        surface2: hex(0x242332),
+        raised: hex(0x2D2B3D),
+        raised_hover: hex(0x3B394E),
+        border: hex(0x262433),
+        border2: hex(0x3C3A50),
+        pressed: hex(0x494760),
+        disabled: hex(0x6A697D),
+        text: hex(0xEEEDF6),
+        muted: hex(0xA6A5B9),
+        subtle: hex(0xCDCCD9),
+        accent: hex(0xC2B6F9),
+        accent_hover: hex(0xD3CBFE),
+        on_accent: hex(0x1B1828),
+        red: hex(0xFF5F57),
+        red_text: hex(0xFF867F),
+        red_fill: hex(0xD5322F),
+        red_fill_hover: hex(0xE04541),
+        amber: hex(0xEBCF7A),
+        blue: hex(0x8ABCFF),
+    },
+    // Daylight
+    Palette {
+        dark: false,
+        bg: hex(0xECF1F2),
+        surface: hex(0xFFFFFF),
+        input: hex(0xF1F6F6),
+        surface2: hex(0xEEF5F5),
+        raised: hex(0xD4E1E2),
+        raised_hover: hex(0xC7D8D9),
+        border: hex(0xD5E1E1),
+        border2: hex(0xB1C5C6),
+        pressed: hex(0x90ABAC),
+        disabled: hex(0x819799),
+        text: hex(0x122527),
+        muted: hex(0x476063),
+        subtle: hex(0x2F474A),
+        accent: hex(0x056662),
+        accent_hover: hex(0x005350),
+        on_accent: hex(0xFFFFFF),
+        red: hex(0xC62F2B),
+        red_text: hex(0xB32824),
+        red_fill: hex(0xC62F2B),
+        red_fill_hover: hex(0xD5433E),
+        amber: hex(0x7A5600),
+        blue: hex(0x1F5FBF),
+    },
+];
+
+/// The theme in use, readable from any thread (the in-game pop-up draws on its own).
+static CURRENT: AtomicU8 = AtomicU8::new(0);
+
+fn current() -> &'static Palette {
+    &PALETTES[CURRENT.load(Ordering::Relaxed) as usize]
+}
+
+/// The logo in the tray and on the taskbar keeps these, so it matches the program's icon.
+pub const LOGO: (Color32, Color32) = (hex(0x7FE0D4), hex(0x06201E));
+
+/// Translucent backdrop used for badges drawn on top of pictures.
 pub fn scrim(alpha: f32) -> Color32 {
-    Color32::from_rgba_unmultiplied(0x0D, 0x0E, 0x12, (alpha * 255.0) as u8)
+    let bg = bg();
+    Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), (alpha * 255.0) as u8)
 }
 
 // ------------------------------------------------------------------ fonts
@@ -103,6 +321,15 @@ pub fn install(ctx: &egui::Context) {
     }
     ctx.set_fonts(fonts);
 
+    apply(ctx, Theme::default());
+}
+
+/// Switch to `theme`: every colour changes from the next frame on.
+pub fn apply(ctx: &egui::Context, theme: Theme) {
+    CURRENT.store(theme as u8, Ordering::Relaxed);
+    let dark = theme.palette().dark;
+    // also turns the window's title bar light or dark
+    ctx.set_theme(if dark { egui::Theme::Dark } else { egui::Theme::Light });
     ctx.all_styles_mut(|style| {
         use egui::TextStyle as T;
         style.text_styles = [
@@ -121,46 +348,47 @@ pub fn install(ctx: &egui::Context) {
         s.combo_height = 300.0;
 
         let v = &mut style.visuals;
-        *v = egui::Visuals::dark();
-        v.panel_fill = BG;
-        v.window_fill = SURFACE2;
-        v.window_stroke = Stroke::new(1.0, BORDER2);
+        *v = if dark { egui::Visuals::dark() } else { egui::Visuals::light() };
+        let shade = |a: u8| Color32::from_black_alpha(if dark { a } else { a / 3 });
+        v.panel_fill = bg();
+        v.window_fill = surface2();
+        v.window_stroke = Stroke::new(1.0, border2());
         v.window_corner_radius = CornerRadius::same(14);
         v.menu_corner_radius = CornerRadius::same(10);
-        v.window_shadow = egui::Shadow { offset: [0, 12], blur: 32, spread: 0, color: Color32::from_black_alpha(110) };
-        v.popup_shadow = egui::Shadow { offset: [0, 8], blur: 20, spread: 0, color: Color32::from_black_alpha(90) };
-        v.faint_bg_color = SURFACE;
-        v.extreme_bg_color = Color32::from_rgb(0x11, 0x13, 0x18);
-        v.text_edit_bg_color = Some(SURFACE);
+        v.window_shadow = egui::Shadow { offset: [0, 12], blur: 32, spread: 0, color: shade(110) };
+        v.popup_shadow = egui::Shadow { offset: [0, 8], blur: 20, spread: 0, color: shade(90) };
+        v.faint_bg_color = surface();
+        v.extreme_bg_color = input();
+        v.text_edit_bg_color = Some(input());
         v.override_text_color = None;
-        v.hyperlink_color = BLUE;
-        v.warn_fg_color = AMBER;
-        v.error_fg_color = RED_TEXT;
-        v.selection.bg_fill = RED;
-        v.selection.stroke = Stroke::new(1.5, Color32::WHITE);
+        v.hyperlink_color = blue();
+        v.warn_fg_color = amber();
+        v.error_fg_color = red_text();
+        v.selection.bg_fill = accent();
+        v.selection.stroke = Stroke::new(1.5, on_accent());
         v.slider_trailing_fill = true;
 
         let w = &mut v.widgets;
         let radius = CornerRadius::same(8);
-        w.noninteractive.bg_fill = SURFACE;
-        w.noninteractive.weak_bg_fill = SURFACE;
-        w.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
-        w.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
+        w.noninteractive.bg_fill = surface();
+        w.noninteractive.weak_bg_fill = surface();
+        w.noninteractive.bg_stroke = Stroke::new(1.0, border());
+        w.noninteractive.fg_stroke = Stroke::new(1.0, text());
         w.noninteractive.corner_radius = radius;
         for (wv, fill, stroke_col) in [
-            (&mut w.inactive, RAISED, Color32::TRANSPARENT),
-            (&mut w.hovered, RAISED_HOVER, BORDER2),
-            (&mut w.active, Color32::from_rgb(0x3A, 0x3F, 0x4A), BORDER2),
-            (&mut w.open, RAISED, BORDER2),
+            (&mut w.inactive, raised(), Color32::TRANSPARENT),
+            (&mut w.hovered, raised_hover(), border2()),
+            (&mut w.active, pressed(), border2()),
+            (&mut w.open, raised(), border2()),
         ] {
             wv.bg_fill = fill;
             wv.weak_bg_fill = fill;
             wv.bg_stroke = Stroke::new(1.0, stroke_col);
-            wv.fg_stroke = Stroke::new(1.5, TEXT);
+            wv.fg_stroke = Stroke::new(1.5, text());
             wv.corner_radius = radius;
             wv.expansion = 0.0;
         }
-        w.inactive.fg_stroke = Stroke::new(1.5, Color32::from_rgb(0xD8, 0xDC, 0xE3));
+        w.inactive.fg_stroke = Stroke::new(1.5, text());
     });
 }
 
@@ -200,6 +428,8 @@ pub mod icon {
     pub const INFO: &str = "\u{e2ce}";
     pub const COPY: &str = "\u{e1ca}";
     pub const OPEN: &str = "\u{e5de}";
+    pub const PALETTE: &str = "\u{e6c8}";
+    pub const POWER: &str = "\u{e3da}";
     pub const SLIDERS: &str = "\u{e434}";
     pub const CLOCK: &str = "\u{e19a}";
     pub const UPLOAD: &str = "\u{e4c0}";
@@ -217,10 +447,16 @@ pub mod icon {
 
 // ------------------------------------------------------------------ building blocks
 
+/// A dialog over the dimmed window.
+pub fn dialog(ui: &Ui, id: &str, add: impl FnOnce(&mut Ui)) -> egui::ModalResponse<()> {
+    let frame = egui::Frame::popup(ui.style()).inner_margin(20);
+    egui::Modal::new(egui::Id::unique(id)).frame(frame).show(ui.ctx(), add)
+}
+
 /// A rounded surface card.
 pub fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     egui::Frame::new()
-        .fill(SURFACE)
+        .fill(surface())
         .corner_radius(16)
         .inner_margin(Margin::same(18))
         .show(ui, |ui| {
@@ -230,14 +466,14 @@ pub fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
         .inner
 }
 
-pub fn card_title(ui: &mut Ui, text: &str) {
-    ui.label(RichText::new(text).font(display(16.0)).color(TEXT));
+pub fn card_title(ui: &mut Ui, title: &str) {
+    ui.label(RichText::new(title).font(display(16.0)).color(text()));
 }
 
 /// Muted label on the left, value on the right.
 pub fn kv(ui: &mut Ui, key: &str, value: impl Into<RichText>) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new(key).color(MUTED));
+        ui.label(RichText::new(key).color(muted()));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(value.into());
         });
@@ -270,23 +506,33 @@ pub fn overlay_badge(ui: &Ui, pos: Pos2, align: egui::Align2, text: &str, font: 
     rect
 }
 
-/// The Clipr logo: red rounded square with a white "record" dot.
+/// The Kept logo in the theme's colours.
 pub fn logo(ui: &mut Ui, size: f32) -> Response {
     let (r, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
-    ui.painter().rect_filled(r, size * 0.28, RED);
-    ui.painter().circle_filled(r.center(), size * 0.18, Color32::WHITE);
+    let px = (size * ui.ctx().pixels_per_point()).round() as u32;
+    // Drawn once, then again only when the theme or the display scale changes.
+    type Cached = (u32, Color32, egui::TextureHandle);
+    let id = egui::Id::unique("logo");
+    let cached = ui.data(|d| d.get_temp::<Cached>(id)).filter(|c| (c.0, c.1) == (px, accent()));
+    let (_, _, texture) = cached.unwrap_or_else(|| {
+        let img = egui::ColorImage::from_rgba_unmultiplied([px as usize; 2], &crate::tray::logo_rgba(px, accent(), on_accent()));
+        let new = (px, accent(), ui.ctx().load_texture("logo", img, egui::TextureOptions::LINEAR));
+        ui.data_mut(|d| d.insert_temp(id, new.clone()));
+        new
+    });
+    egui::Image::new(&texture).paint_at(ui, r);
     resp
 }
 
 /// Segmented control (tabs / mutually exclusive options) on a dark track.
 /// Returns true when the value changed.
 pub fn segmented<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, String)]) -> bool {
-    segmented_with(ui, value, options, SURFACE)
+    segmented_with(ui, value, options, surface())
 }
 
 /// Segmented control for use inside a card (darker track).
 pub fn segmented_on_card<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, String)]) -> bool {
-    segmented_with(ui, value, options, BG)
+    segmented_with(ui, value, options, input())
 }
 
 fn segmented_with<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(T, String)], track: Color32) -> bool {
@@ -309,27 +555,42 @@ fn segmented_with<T: PartialEq + Clone>(ui: &mut Ui, value: &mut T, options: &[(
 /// One segment of a segmented control.
 pub fn seg_button(ui: &mut Ui, label: &str, on: bool) -> Response {
     let font = if on { semibold(13.5) } else { medium(13.5) };
-    let galley = ui.painter().layout_no_wrap(label.to_string(), font, if on { TEXT } else { MUTED });
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font, Color32::PLACEHOLDER);
     let size = galley.size() + egui::vec2(24.0, 14.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let fill = if on {
-        RAISED
+        raised()
     } else if resp.hovered() {
-        SURFACE2
+        surface2()
     } else {
         Color32::TRANSPARENT
     };
     ui.painter().rect_filled(rect, 7.0, fill);
-    let col = if on || resp.hovered() { TEXT } else { MUTED };
+    let col = if on || resp.hovered() { text() } else { muted() };
     ui.painter().galley(rect.center() - galley.size() / 2.0, galley, col);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Rounded filter button; `on` = this filter is active.
+pub fn chip(ui: &mut Ui, label: &str, on: bool) -> Response {
+    let galley = ui.painter().layout_no_wrap(label.to_string(), semibold(13.0), if on { on_accent() } else { subtle() });
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(galley.size().x + 28.0, 32.0), Sense::click());
+    let (fill, line) = match (on, resp.hovered()) {
+        (true, true) => (accent_hover(), accent_hover()),
+        (true, false) => (accent(), accent()),
+        (false, true) => (surface2(), pressed()),
+        (false, false) => (surface(), border2()),
+    };
+    ui.painter().rect(rect, 16.0, fill, Stroke::new(1.0, line), egui::StrokeKind::Inside);
+    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, subtle());
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Kind {
-    /// Light grey on dark: the main safe action.
-    Light,
-    /// Red: recording / export.
+    /// Accent colour: the main safe action.
+    Accent,
+    /// Red: a recording that is running, and deleting.
     Red,
     /// Outlined dark.
     Dark,
@@ -340,32 +601,34 @@ pub enum Kind {
 fn kind_colors(kind: Kind, hovered: bool, enabled: bool) -> (Color32, Color32, Color32, Stroke) {
     // (fill, text, sub-text, stroke)
     let (fill, text, sub, stroke) = match kind {
-        Kind::Light => (if hovered { Color32::WHITE } else { TEXT }, BG, Color32::from_rgb(0x3F, 0x44, 0x50), Stroke::NONE),
-        Kind::Red => (if hovered { RED_HOVER } else { RED }, Color32::WHITE, Color32::WHITE, Stroke::NONE),
-        Kind::Dark => (
-            if hovered { SURFACE2 } else { SURFACE },
-            TEXT,
-            MUTED,
-            Stroke::new(1.0, if hovered { Color32::from_rgb(0x3A, 0x3F, 0x4A) } else { BORDER2 }),
-        ),
-        Kind::Grey => (if hovered { RAISED_HOVER } else { RAISED }, TEXT, MUTED, Stroke::NONE),
+        Kind::Accent => (if hovered { accent_hover() } else { accent() }, on_accent(), on_accent(), Stroke::NONE),
+        Kind::Red => (if hovered { red_fill_hover() } else { red_fill() }, Color32::WHITE, Color32::WHITE, Stroke::NONE),
+        Kind::Dark => {
+            (if hovered { surface2() } else { surface() }, text(), muted(), Stroke::new(1.0, if hovered { pressed() } else { border2() }))
+        }
+        Kind::Grey => (if hovered { raised_hover() } else { raised() }, text(), muted(), Stroke::NONE),
     };
-    if enabled {
-        (fill, text, sub, stroke)
-    } else {
-        (SURFACE, Color32::from_rgb(0x5C, 0x62, 0x6E), Color32::from_rgb(0x4A, 0x4F, 0x5A), Stroke::new(1.0, BORDER))
-    }
+    if enabled { (fill, text, sub, stroke) } else { (surface(), disabled(), disabled(), Stroke::new(1.0, border())) }
 }
 
-/// Big action tile: icon, label, hotkey underneath.
-pub fn action_tile(ui: &mut Ui, width: f32, icon_glyph: &str, label: &str, hotkey: &str, kind: Kind, enabled: bool) -> Response {
+/// Big action tile: icon, label, hotkey underneath. `icon_color` = None uses the text colour.
+pub fn action_tile(
+    ui: &mut Ui,
+    width: f32,
+    (icon_glyph, icon_color): (&str, Option<Color32>),
+    label: &str,
+    hotkey: &str,
+    kind: Kind,
+    enabled: bool,
+) -> Response {
     let size = egui::vec2(width, 104.0);
     let (rect, resp) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
     let (fill, text, sub, stroke) = kind_colors(kind, enabled && resp.hovered(), enabled);
     let p = ui.painter();
     p.rect(rect, 14.0, fill, stroke, egui::StrokeKind::Inside);
     let x = rect.left() + 18.0;
-    p.text(egui::pos2(x, rect.top() + 18.0), egui::Align2::LEFT_TOP, icon_glyph, regular(22.0), text);
+    let icon_color = icon_color.filter(|_| enabled).unwrap_or(text);
+    p.text(egui::pos2(x, rect.top() + 18.0), egui::Align2::LEFT_TOP, icon_glyph, regular(22.0), icon_color);
     p.text(egui::pos2(x, rect.top() + 52.0), egui::Align2::LEFT_TOP, label, semibold(16.0), text);
     p.text(
         egui::pos2(x, rect.top() + 76.0),
@@ -385,7 +648,7 @@ pub fn button(ui: &mut Ui, icon_glyph: Option<&str>, label: &str, kind: Kind, en
         None => label.to_string(),
     };
     let font = semibold(14.0);
-    let galley = ui.painter().layout_no_wrap(text, font, TEXT);
+    let galley = ui.painter().layout_no_wrap(text, font, Color32::PLACEHOLDER);
     let h = 36.0;
     let pad = if label.is_empty() { (h - galley.size().x) / 2.0 } else { 14.0 };
     let size = egui::vec2((galley.size().x + pad * 2.0).max(h), h);
@@ -396,6 +659,14 @@ pub fn button(ui: &mut Ui, icon_glyph: Option<&str>, label: &str, kind: Kind, en
     if enabled { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp }
 }
 
+/// The main action of a card: as wide as the card, a little taller.
+pub fn wide_button(ui: &mut Ui, icon_glyph: &str, label: &str) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 40.0), Sense::click());
+    ui.painter().rect_filled(rect, 10.0, if resp.hovered() { accent_hover() } else { accent() });
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, format!("{icon_glyph}  {label}"), semibold(15.0), on_accent());
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 /// Square icon-only button with a tooltip.
 pub fn icon_button(ui: &mut Ui, icon_glyph: &str, tooltip: &str, kind: Kind, enabled: bool) -> Response {
     button(ui, Some(icon_glyph), "", kind, enabled).on_hover_text(tooltip)
@@ -404,7 +675,7 @@ pub fn icon_button(ui: &mut Ui, icon_glyph: &str, tooltip: &str, kind: Kind, ena
 /// Thin level bar (audio meters, volume).
 pub fn bar(ui: &mut Ui, frac: f32, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 6.0), Sense::hover());
-    ui.painter().rect_filled(rect, 3.0, BORDER);
+    ui.painter().rect_filled(rect, 3.0, border());
     let w = rect.width() * frac.clamp(0.0, 1.0);
     if w > 0.5 {
         ui.painter().rect_filled(Rect::from_min_size(rect.min, egui::vec2(w.max(6.0), rect.height())), 3.0, color);
@@ -414,12 +685,110 @@ pub fn bar(ui: &mut Ui, frac: f32, color: Color32) {
 /// Dark placeholder box with an icon and a line of text in the middle.
 pub fn empty_state(ui: &Ui, rect: Rect, icon_glyph: &str, line: &str) {
     let p = ui.painter();
-    p.text(
-        rect.center() - egui::vec2(0.0, 14.0),
-        egui::Align2::CENTER_CENTER,
-        icon_glyph,
-        regular(34.0),
-        Color32::from_rgb(0x4A, 0x4F, 0x5A),
-    );
-    p.text(rect.center() + egui::vec2(0.0, 18.0), egui::Align2::CENTER_CENTER, line, regular(14.0), MUTED);
+    p.text(rect.center() - egui::vec2(0.0, 14.0), egui::Align2::CENTER_CENTER, icon_glyph, regular(34.0), disabled());
+    p.text(rect.center() + egui::vec2(0.0, 18.0), egui::Align2::CENTER_CENTER, line, regular(14.0), muted());
+}
+
+/// On/off switch.
+pub fn switch(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
+    let (rect, mut resp) = ui.allocate_exact_size(egui::vec2(46.0, 26.0), Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    let enabled = ui.is_enabled();
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Switch, enabled, *on, label));
+    let t = ui.ctx().animate_bool_with_time(resp.id, *on, 0.12);
+    let (track, line, knob) = if *on { (accent(), accent(), on_accent()) } else { (raised(), muted(), muted()) };
+    let p = ui.painter();
+    p.rect(rect, 13.0, track, Stroke::new(1.0, line), egui::StrokeKind::Inside);
+    p.circle_filled(egui::pos2(egui::lerp(rect.left() + 13.0..=rect.right() - 13.0, t), rect.center().y), 9.0, knob);
+    if resp.has_focus() {
+        p.rect_stroke(rect.expand(3.0), 16.0, Stroke::new(1.5, text()), egui::StrokeKind::Outside);
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// One theme in the theme picker: a tiny Kept in its colours, its name and a short description.
+pub fn theme_card(ui: &mut Ui, theme: Theme, width: f32, on: bool) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 154.0), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, theme.name()));
+    let c = theme.palette();
+    let p = ui.painter();
+    let (line, thick) = match (on, resp.hovered() || resp.has_focus()) {
+        (true, _) => (accent(), 2.0),
+        (false, true) => (pressed(), 2.0),
+        (false, false) => (raised(), 1.0),
+    };
+    p.rect(rect, 16.0, surface(), Stroke::new(thick, line), egui::StrokeKind::Inside);
+
+    let r = Rect::from_min_size(rect.min + egui::vec2(11.0, 11.0), egui::vec2(width - 22.0, 104.0));
+    p.rect_filled(r, 9.0, c.bg);
+    let rail = CornerRadius { nw: 9, sw: 9, ne: 0, se: 0 };
+    p.rect_filled(Rect::from_min_size(r.min, egui::vec2(26.0, r.height())), rail, c.surface);
+    let dot = |y: f32, col: Color32| {
+        p.rect_filled(Rect::from_center_size(egui::pos2(r.left() + 13.0, r.top() + y), Vec2::splat(13.0)), 4.0, col);
+    };
+    dot(15.0, c.accent);
+    dot(35.0, c.raised);
+    let inner = Rect::from_min_max(r.min + egui::vec2(36.0, 10.0), r.max - egui::vec2(10.0, 10.0));
+    p.rect_filled(Rect::from_min_size(inner.min, egui::vec2(inner.width() * 0.52, 7.0)), 3.5, c.text);
+    p.rect_filled(Rect::from_min_max(inner.min + egui::vec2(0.0, 15.0), inner.max - egui::vec2(0.0, 30.0)), 6.0, c.raised);
+    let w = (inner.width() - 6.0) / 2.0;
+    let button = |x: f32| Rect::from_min_size(egui::pos2(inner.left() + x, inner.bottom() - 22.0), egui::vec2(w, 22.0));
+    p.rect_filled(button(0.0), 6.0, c.accent);
+    p.rect(button(w + 6.0), 6.0, c.surface, Stroke::new(1.0, c.border2), egui::StrokeKind::Inside);
+    p.circle_filled(button(w + 6.0).center(), 4.0, c.red);
+    p.rect_stroke(r, 9.0, Stroke::new(1.0, c.border2), egui::StrokeKind::Inside);
+
+    let x = rect.left() + 14.0;
+    p.text(egui::pos2(x, r.bottom() + 11.0), egui::Align2::LEFT_TOP, theme.name(), semibold(15.0), text());
+    if on {
+        p.text(egui::pos2(rect.right() - 14.0, r.bottom() + 11.0), egui::Align2::RIGHT_TOP, icon::CHECK, regular(16.0), accent());
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// How well `a` reads on `b` (WCAG contrast, 4.5 is the minimum for small text).
+    fn contrast(a: Color32, b: Color32) -> f32 {
+        let lum = |c: Color32| {
+            let l = egui::Rgba::from(c);
+            0.2126 * l.r() + 0.7152 * l.g() + 0.0722 * l.b()
+        };
+        let (a, b) = (lum(a), lum(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn every_theme_is_readable() {
+        for t in Theme::ALL {
+            let p = t.palette();
+            for (what, fg, bg) in [
+                ("text on window", p.text, p.bg),
+                ("text on card", p.text, p.surface),
+                ("muted on card", p.muted, p.surface),
+                ("muted on window", p.muted, p.bg),
+                ("text on button", p.text, p.raised),
+                ("accent on card", p.accent, p.surface),
+                ("text on accent", p.on_accent, p.accent),
+                ("error on window", p.red_text, p.bg),
+                ("white on red", Color32::WHITE, p.red_fill),
+                ("warning on card", p.amber, p.surface),
+            ] {
+                assert!(contrast(fg, bg) >= 4.5, "{}: {what} is {:.1}", t.name(), contrast(fg, bg));
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_theme_name_keeps_the_settings() {
+        assert_eq!(serde_json::from_str::<Theme>("\"Neon\"").unwrap(), Theme::Petrol);
+        for t in Theme::ALL {
+            assert_eq!(serde_json::from_str::<Theme>(&serde_json::to_string(&t).unwrap()).unwrap(), t);
+        }
+    }
 }

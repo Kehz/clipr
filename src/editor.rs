@@ -46,7 +46,10 @@ impl Timeline {
         if info.duration <= 0.0 || info.width == 0 {
             return Err(anyhow!("{} has no video", file.display()));
         }
-        self.checkpoint();
+        // opening the first clip isn't an edit: undoing it would leave an empty timeline
+        if !self.sources.is_empty() {
+            self.checkpoint();
+        }
         self.sources.push(Source { file: file.to_path_buf(), info: info.clone() });
         self.pieces.push(Piece { src: self.sources.len() - 1, start: 0.0, end: info.duration });
         Ok(())
@@ -162,7 +165,7 @@ impl Timeline {
             .collect()
     }
 
-    /// Default volumes: everything at 100%, except a Clipr "Mixed" track when the separate
+    /// Default volumes: everything at 100%, except a Kept "Mixed" track when the separate
     /// tracks exist too (otherwise you'd hear everything twice).
     pub fn default_volumes(&self) -> Vec<f32> {
         let t = self.audio_tracks();
@@ -229,10 +232,10 @@ pub fn build_export_args(tl: &Timeline, o: &ExportOpts) -> Result<(Vec<String>, 
             let f = &tl.sources[p.src].file;
             list += &format!("file '{}'\ninpoint {:.3}\noutpoint {:.3}\n", ffmpeg::concat_escape(f), p.start, p.end);
         }
-        let list_path = std::env::temp_dir().join(format!("clipr_export_{}.txt", std::process::id()));
+        let list_path = std::env::temp_dir().join(format!("kept_export_{}.txt", std::process::id()));
         a.extend([s("-f"), s("concat"), s("-safe"), s("0"), s("-i")]);
         a.push(list_path.to_string_lossy().into_owned());
-        a.extend([s("-map"), s("0"), s("-c"), s("copy"), s("-movflags"), s("+faststart"), s("-metadata"), s("comment=Edited with Clipr")]);
+        a.extend([s("-map"), s("0"), s("-c"), s("copy"), s("-movflags"), s("+faststart"), s("-metadata"), s("comment=Edited with Kept")]);
         a.extend(ffmpeg::clip_tag_args(o.game.as_deref(), o.source.as_deref()));
         a.extend(crate::recorder::title_args(&tl.audio_tracks()));
         a.push(o.out.to_string_lossy().into_owned());
@@ -327,7 +330,7 @@ pub fn build_export_args(tl: &Timeline, o: &ExportOpts) -> Result<(Vec<String>, 
     if !out_tracks.is_empty() {
         a.extend([s("-c:a"), s("aac"), s("-b:a"), format!("{}k", o.audio_kbps)]);
     }
-    a.extend([s("-movflags"), s("+faststart"), s("-metadata"), s("comment=Edited with Clipr")]);
+    a.extend([s("-movflags"), s("+faststart"), s("-metadata"), s("comment=Edited with Kept")]);
     a.extend(ffmpeg::clip_tag_args(o.game.as_deref(), o.source.as_deref()));
     a.push(o.out.to_string_lossy().into_owned());
     Ok((a, None))

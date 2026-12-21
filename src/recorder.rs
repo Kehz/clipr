@@ -49,7 +49,7 @@ pub type Chunk = Arc<[u8]>;
 
 /// A manual recording, written straight to a (fragmented) .mp4 by a second FFmpeg as it
 /// comes in: no temp file, nothing to remux at the end, and the file stays playable even if
-/// Clipr or the PC goes down mid-recording.
+/// Kept or the PC goes down mid-recording.
 struct ManualRec {
     /// Where FFmpeg writes while recording (`<final>.part`, so the Clips list ignores it).
     part: PathBuf,
@@ -232,6 +232,7 @@ impl Recorder {
     }
 
     /// Bytes of video+audio currently held in memory for the replay buffer.
+    #[cfg(test)]
     pub fn buffer_bytes(&self) -> u64 {
         self.inner.buf_bytes.load(Ordering::Relaxed)
     }
@@ -493,7 +494,7 @@ fn take_manual(inner: &Inner) -> Option<ManualRec> {
     m
 }
 
-/// Recordings left as `.mp4.part` (Clipr or the PC went down mid-recording) are playable
+/// Recordings left as `.mp4.part` (Kept or the PC went down mid-recording) are playable
 /// (fragmented MP4): give them their real name so they show up with the other clips.
 fn recover_parts(dir: &std::path::Path) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
@@ -583,10 +584,13 @@ fn read_stream(inner: &Inner, mut out: impl Read) {
     }
 }
 
+/// How the error for a clip that couldn't be saved starts.
+pub const SAVE_FAILED: &str = "Couldn't save clip";
+
 fn report(inner: &Inner, r: Result<PathBuf>) {
     let _ = inner.events.send(match r {
         Ok(p) => Event::ClipSaved(p),
-        Err(e) => Event::Error(format!("Couldn't save clip: {e:#}")),
+        Err(e) => Event::Error(format!("{SAVE_FAILED}: {e:#}")),
     });
 }
 
@@ -904,10 +908,10 @@ mod ram_tests {
         let tools = Tools::locate("").unwrap();
         let mut cfg = Config::default();
         cfg.replay_seconds = 3;
-        cfg.output_dir = std::env::temp_dir().join("clipr_ramtest");
+        cfg.output_dir = std::env::temp_dir().join("kept_ramtest");
         let _ = std::fs::remove_dir_all(&cfg.output_dir);
         std::fs::create_dir_all(&cfg.output_dir).unwrap();
-        // a live source at real-time speed, shaped like Clipr's capture output
+        // a live source at real-time speed, shaped like Kept's capture output
         let mut child = std::process::Command::new(&tools.ffmpeg)
             .args([
                 "-hide_banner",

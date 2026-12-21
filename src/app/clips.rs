@@ -103,13 +103,13 @@ impl ClipApp {
                 let sw = if compact { 150.0 } else { 210.0 };
                 ui.allocate_ui_with_layout(egui::vec2(sw, 36.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     egui::Frame::new()
-                        .fill(theme::SURFACE)
-                        .stroke(egui::Stroke::new(1.0, theme::BORDER2))
+                        .fill(theme::surface())
+                        .stroke(egui::Stroke::new(1.0, theme::border2()))
                         .corner_radius(10)
                         .inner_margin(egui::Margin::symmetric(10, 3))
                         .show(ui, |ui| {
                             ui.set_width(sw - 22.0);
-                            ui.label(RichText::new(icon::SEARCH).color(theme::MUTED));
+                            ui.label(RichText::new(icon::SEARCH).color(theme::muted()));
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.clip_search)
                                     .hint_text("Search clips")
@@ -120,7 +120,7 @@ impl ClipApp {
                             );
                             if !self.clip_search.is_empty()
                                 && ui
-                                    .add(egui::Label::new(RichText::new(icon::X).color(theme::MUTED)).sense(egui::Sense::click()))
+                                    .add(egui::Label::new(RichText::new(icon::X).color(theme::muted())).sense(egui::Sense::click()))
                                     .clicked()
                             {
                                 self.clip_search.clear();
@@ -131,11 +131,49 @@ impl ClipApp {
         });
         ui.add_space(10.0);
 
+        // ---- filter by game
+        let view = self.clips_edited_view;
+        let games: Vec<Option<String>> = self
+            .clips
+            .iter()
+            .map(|c| {
+                self.thumbs.want_tags(&c.path);
+                clip_game(self.thumbs.tags(&c.path), &c.path)
+            })
+            .collect();
+        let shown = self.clips.iter().zip(&games).filter(|(c, _)| c.edited == view).map(|(_, g)| g.as_deref());
+        let (counts, other) = count_games(shown);
+        let gone = match &self.clip_game {
+            GameFilter::All => false,
+            GameFilter::Game(g) => !counts.iter().any(|(n, _)| n == g),
+            GameFilter::Other => other == 0,
+        };
+        if gone {
+            self.clip_game = GameFilter::All; // its last clip was deleted, or it's the other sub-tab
+        }
+        if counts.len() + usize::from(other > 0) >= 2 {
+            let before = self.clip_game.clone();
+            self.ui_game_filter(ui, &counts, other);
+            if self.clip_game != before {
+                for c in &mut self.clips {
+                    c.selected = false; // never act on selected clips that are now hidden
+                }
+            }
+            ui.add_space(8.0);
+        }
+
         // ---- which clips, in what order
         let q = self.clip_search.trim().to_lowercase();
         let mut idx: Vec<usize> = (0..self.clips.len())
             .filter(|&i| self.clips[i].edited == view)
-            .filter(|&i| q.is_empty() || self.clips[i].search.contains(&q))
+            .filter(|&i| match &self.clip_game {
+                GameFilter::All => true,
+                GameFilter::Game(g) => games[i].as_ref() == Some(g),
+                GameFilter::Other => games[i].is_none(),
+            })
+            .filter(|&i| {
+                q.is_empty() || self.clips[i].search.contains(&q) || games[i].as_ref().is_some_and(|g| g.to_lowercase().contains(&q))
+            })
             .collect();
         match self.clip_sort {
             SortBy::Newest => idx.sort_by(|&a, &b| self.clips[b].modified.cmp(&self.clips[a].modified)),
@@ -147,15 +185,15 @@ impl ClipApp {
         if idx.is_empty() {
             let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 260.0), egui::Sense::hover());
             let line = if !q.is_empty() {
-                "No clips match your search."
+                "No clips found."
             } else if view {
-                "Nothing yet. Clips you export from the editor show up here."
+                "No edited clips yet."
             } else {
-                "No recordings yet. Start the replay buffer on the Record tab."
+                "No recordings yet."
             };
             theme::empty_state(ui, rect, icon::FILM, line);
         } else {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("page_clips").auto_shrink([false, false]).show(ui, |ui| {
                 let avail = ui.available_width() - 14.0; // leave room for the scroll bar
                 let cols = (((avail + GAP) / (TILE_MIN_W + GAP)).floor() as usize).max(1);
                 let w = (avail - GAP * (cols as f32 - 1.0)) / cols as f32;
@@ -173,7 +211,7 @@ impl ClipApp {
                 ui.add_space(4.0);
                 for (label, items) in groups {
                     if !label.is_empty() {
-                        ui.label(RichText::new(label).size(13.0).color(theme::MUTED));
+                        ui.label(RichText::new(label).size(13.0).color(theme::muted()));
                         ui.add_space(2.0);
                     }
                     for row in items.chunks(cols) {
@@ -188,7 +226,7 @@ impl ClipApp {
                         ui.horizontal_top(|ui| {
                             ui.spacing_mut().item_spacing.x = GAP;
                             for &i in row {
-                                let a = clip_tile(ui, &self.thumbs, &self.clips[i], w, any_selected);
+                                let a = clip_tile(ui, &self.thumbs, &self.clips[i], w, any_selected, !label.is_empty());
                                 actions.push((i, a));
                             }
                         });
@@ -253,27 +291,81 @@ impl ClipApp {
         }
     }
 
+    /// One button per game, most clips first. Games that don't fit in the row go in a menu.
+    fn ui_game_filter(&mut self, ui: &mut egui::Ui, counts: &[(String, usize)], other: usize) {
+        let mut items = vec![(GameFilter::All, "All games".to_string())];
+        items.extend(counts.iter().map(|(g, n)| {
+            let short =
+                if g.chars().count() > 24 { format!("{}…", g.chars().take(23).collect::<String>().trim_end()) } else { g.clone() };
+            (GameFilter::Game(g.clone()), format!("{short} · {n}"))
+        }));
+        if other > 0 {
+            items.push((GameFilter::Other, format!("Other · {other}")));
+        }
+        let mut pick = None;
+        ui.horizontal(|ui| {
+            const MORE_W: f32 = 90.0;
+            let width = |ui: &egui::Ui, label: &str| {
+                let g = ui.painter().layout_no_wrap(label.to_string(), theme::semibold(13.0), theme::text());
+                g.size().x + 28.0 + ui.spacing().item_spacing.x
+            };
+            let widths: Vec<f32> = items.iter().map(|(_, l)| width(ui, l)).collect();
+            let room = ui.available_width();
+            let fits = if widths.iter().sum::<f32>() <= room {
+                items.len()
+            } else {
+                let mut used = MORE_W;
+                widths
+                    .iter()
+                    .take_while(|w| {
+                        used += **w;
+                        used <= room
+                    })
+                    .count()
+                    .max(1)
+            };
+            for (f, label) in &items[..fits] {
+                if theme::chip(ui, label, self.clip_game == *f).clicked() {
+                    pick = Some(f.clone());
+                }
+            }
+            if fits < items.len() {
+                let hidden_on = items[fits..].iter().any(|(f, _)| *f == self.clip_game);
+                let label =
+                    RichText::new("More").font(theme::semibold(13.0)).color(if hidden_on { theme::accent() } else { theme::subtle() });
+                ui.menu_button(label, |ui| {
+                    egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                        for (f, label) in &items[fits..] {
+                            if ui.selectable_label(self.clip_game == *f, label).clicked() {
+                                pick = Some(f.clone());
+                                ui.close();
+                            }
+                        }
+                    });
+                });
+            }
+        });
+        if let Some(f) = pick {
+            self.clip_game = f;
+        }
+    }
+
     /// "Delete these clips?" dialog. Clips go to the Recycle Bin so a mistake can be undone.
     pub(super) fn ui_delete_confirm(&mut self, ui: &mut egui::Ui) {
         let Some(paths) = self.pending_delete.clone() else { return };
         let total: u64 = self.clips.iter().filter(|c| paths.contains(&c.path)).map(|c| c.size).sum();
         let mut choice: Option<bool> = None;
-        let modal = egui::Modal::new(egui::Id::unique("delete_confirm")).show(ui.ctx(), |ui| {
+        let modal = theme::dialog(ui, "delete_confirm", |ui| {
             ui.set_max_width(440.0);
             let what = if paths.len() == 1 { "this clip".to_string() } else { format!("these {} clips", paths.len()) };
-            ui.label(RichText::new(format!("Delete {what}?")).font(theme::display(20.0)).color(theme::TEXT));
+            ui.label(RichText::new(format!("Delete {what}?")).font(theme::display(20.0)).color(theme::text()));
             ui.add_space(4.0);
             for p in paths.iter().take(8) {
-                ui.label(RichText::new(format!("•  {}", clip_title(p))).color(theme::SUBTLE));
+                ui.label(RichText::new(format!("•  {}", clip_title(p))).color(theme::subtle()));
             }
             if paths.len() > 8 {
-                ui.label(RichText::new(format!("…and {} more", paths.len() - 8)).color(theme::MUTED));
+                ui.label(RichText::new(format!("…and {} more", paths.len() - 8)).color(theme::muted()));
             }
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new(format!("{} will be moved to the Recycle Bin, so you can restore it from there.", fmt_size(total)))
-                    .color(theme::MUTED),
-            );
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 if theme::button(ui, Some(icon::TRASH), "Move to Recycle Bin", Kind::Red, true).clicked() {
@@ -323,6 +415,31 @@ impl ClipApp {
     }
 }
 
+/// The game a clip is from. Clips from before Kept stored it fall back to the name they were
+/// saved under. None for screen recordings, and while the tags are still being read.
+fn clip_game(tags: Option<crate::thumbs::Tags>, p: &Path) -> Option<String> {
+    let t = tags?;
+    match t {
+        crate::thumbs::Tags { game: Some(g), .. } => Some(g),
+        crate::thumbs::Tags { source: Some(_), .. } => None,
+        t => super::record::clip_origin(Some(t), p),
+    }
+}
+
+/// Clips per game (most first, then by name), and how many have no game.
+fn count_games<'a>(games: impl Iterator<Item = Option<&'a str>>) -> (Vec<(String, usize)>, usize) {
+    let (mut by_game, mut other) = (std::collections::BTreeMap::<&str, usize>::new(), 0);
+    for g in games {
+        match g {
+            Some(g) => *by_game.entry(g).or_default() += 1,
+            None => other += 1,
+        }
+    }
+    let mut v: Vec<(String, usize)> = by_game.into_iter().map(|(g, n)| (g.to_string(), n)).collect();
+    v.sort_by_key(|(_, n)| std::cmp::Reverse(*n)); // stable: ties stay in name order
+    (v, other)
+}
+
 /// "Today", "Yesterday" or e.g. "Mon, Dec 12".
 pub(super) fn day_label(t: SystemTime) -> String {
     let d: chrono::DateTime<chrono::Local> = t.into();
@@ -338,7 +455,7 @@ pub(super) fn day_label(t: SystemTime) -> String {
 }
 
 /// One clip in the grid. Click opens it in the editor (or toggles selection while selecting).
-fn clip_tile(ui: &mut egui::Ui, thumbs: &crate::thumbs::Thumbs, c: &ClipEntry, w: f32, selecting: bool) -> TileActions {
+fn clip_tile(ui: &mut egui::Ui, thumbs: &crate::thumbs::Thumbs, c: &ClipEntry, w: f32, selecting: bool, by_day: bool) -> TileActions {
     let mut a = TileActions::default();
     let th = w * 9.0 / 16.0;
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, th + 52.0), egui::Sense::click());
@@ -353,8 +470,8 @@ fn clip_tile(ui: &mut egui::Ui, thumbs: &crate::thumbs::Thumbs, c: &ClipEntry, w
             egui::Image::new((tex.id(), img.size())).corner_radius(12.0).paint_at(ui, img);
         }
         None => {
-            ui.painter().rect_filled(img, 12.0, theme::RAISED);
-            ui.painter().text(img.center(), egui::Align2::CENTER_CENTER, icon::FILM, theme::regular(28.0), theme::MUTED);
+            ui.painter().rect_filled(img, 12.0, theme::raised());
+            ui.painter().text(img.center(), egui::Align2::CENTER_CENTER, icon::FILM, theme::regular(28.0), theme::muted());
         }
     }
     if let Some((_, d)) = &thumb {
@@ -364,7 +481,7 @@ fn clip_tile(ui: &mut egui::Ui, thumbs: &crate::thumbs::Thumbs, c: &ClipEntry, w
             egui::Align2::RIGHT_BOTTOM,
             &fmt_duration(*d),
             theme::semibold(12.0),
-            theme::TEXT,
+            theme::text(),
         );
     }
 
@@ -379,16 +496,16 @@ fn clip_tile(ui: &mut egui::Ui, thumbs: &crate::thumbs::Thumbs, c: &ClipEntry, w
             .interact(play_r, id.with("play"), egui::Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text("Play in your video player");
-        ui.painter().rect_filled(edit_r, 10.0, if er.hovered() { Color32::WHITE } else { theme::TEXT });
+        ui.painter().rect_filled(edit_r, 10.0, if er.hovered() { theme::accent_hover() } else { theme::accent() });
         ui.painter().text(
             edit_r.center(),
             egui::Align2::CENTER_CENTER,
             format!("{}  Edit", icon::SCISSORS),
             theme::semibold(14.0),
-            theme::BG,
+            theme::on_accent(),
         );
-        ui.painter().rect_filled(play_r, 10.0, if pr.hovered() { theme::BG } else { theme::scrim(0.85) });
-        ui.painter().text(play_r.center(), egui::Align2::CENTER_CENTER, icon::PLAY, theme::icon_fill(16.0), theme::TEXT);
+        ui.painter().rect_filled(play_r, 10.0, if pr.hovered() { theme::bg() } else { theme::scrim(0.85) });
+        ui.painter().text(play_r.center(), egui::Align2::CENTER_CENTER, icon::PLAY, theme::icon_fill(16.0), theme::text());
         on_button = er.hovered() || pr.hovered();
         a.open |= er.clicked();
         a.play |= pr.clicked();
@@ -403,26 +520,20 @@ fn clip_tile(ui: &mut egui::Ui, thumbs: &crate::thumbs::Thumbs, c: &ClipEntry, w
             .on_hover_text(if c.selected { "Deselect" } else { "Select" });
         on_button |= r.hovered();
         if c.selected {
-            ui.painter().circle_filled(cr.center(), 12.0, theme::RED);
-            ui.painter().text(cr.center(), egui::Align2::CENTER_CENTER, icon::CHECK, theme::semibold(14.0), Color32::WHITE);
+            ui.painter().circle_filled(cr.center(), 12.0, theme::accent());
+            ui.painter().text(cr.center(), egui::Align2::CENTER_CENTER, icon::CHECK, theme::semibold(14.0), theme::on_accent());
         } else {
             ui.painter().circle_filled(cr.center(), 12.0, theme::scrim(0.7));
-            ui.painter().circle_stroke(cr.center(), 11.0, egui::Stroke::new(1.5, if r.hovered() { Color32::WHITE } else { theme::SUBTLE }));
+            ui.painter().circle_stroke(
+                cr.center(),
+                11.0,
+                egui::Stroke::new(1.5, if r.hovered() { theme::text() } else { theme::subtle() }),
+            );
         }
         a.toggle |= r.clicked();
     }
-    if c.edited {
-        theme::overlay_badge(
-            ui,
-            img.right_top() + egui::vec2(-8.0, 8.0),
-            egui::Align2::RIGHT_TOP,
-            "EDITED",
-            theme::semibold(11.0),
-            theme::BLUE,
-        );
-    }
     if c.selected {
-        ui.painter().rect_stroke(img.expand(3.0), 15.0, egui::Stroke::new(2.0, theme::RED), egui::StrokeKind::Outside);
+        ui.painter().rect_stroke(img.expand(3.0), 15.0, egui::Stroke::new(2.0, theme::accent()), egui::StrokeKind::Outside);
     }
 
     // Twitch-style: clip name, then game · when (size on the right)
@@ -432,17 +543,22 @@ fn clip_tile(ui: &mut egui::Ui, thumbs: &crate::thumbs::Thumbs, c: &ClipEntry, w
         job.wrap = egui::text::TextWrapping::truncate_at_width(width);
         ui.painter().layout_job(job)
     };
-    let size_g = ui.painter().layout_no_wrap(fmt_size(c.size), theme::regular(12.0), theme::MUTED);
-    let title = elide(c.title.clone(), theme::semibold(15.0), theme::TEXT, w);
-    let sub = match super::record::clip_origin(thumbs.tags(&c.path), &c.path) {
-        Some(g) => format!("{g} · {}", c.when),
-        None => c.when.clone(),
+    let size_g = ui.painter().layout_no_wrap(fmt_size(c.size), theme::regular(12.0), theme::muted());
+    let title = elide(c.title.clone(), theme::semibold(15.0), theme::text(), w);
+    // under a day's heading the time is enough
+    let when = match c.when.rsplit_once(", ") {
+        Some((day, time)) if by_day && c.day.ends_with(day) => time,
+        _ => c.when.as_str(),
     };
-    let sub = elide(sub, theme::regular(12.5), theme::MUTED, w - size_g.size().x - 12.0);
+    let sub = match super::record::clip_origin(thumbs.tags(&c.path), &c.path).filter(|g| *g != c.title) {
+        Some(g) => format!("{g} · {when}"),
+        None => when.to_string(),
+    };
+    let sub = elide(sub, theme::regular(12.5), theme::muted(), w - size_g.size().x - 12.0);
     let th2 = title.size().y;
-    ui.painter().galley(egui::pos2(img.left(), ty), title, theme::TEXT);
-    ui.painter().galley(egui::pos2(img.left(), ty + th2 + 3.0), sub, theme::MUTED);
-    ui.painter().galley(egui::pos2(img.right() - size_g.size().x, ty + th2 + 3.0), size_g, theme::MUTED);
+    ui.painter().galley(egui::pos2(img.left(), ty), title, theme::text());
+    ui.painter().galley(egui::pos2(img.left(), ty + th2 + 3.0), sub, theme::muted());
+    ui.painter().galley(egui::pos2(img.right() - size_g.size().x, ty + th2 + 3.0), size_g, theme::muted());
 
     // clicks on the tile itself
     let ctrl = ui.input(|i| i.modifiers.command || i.modifiers.shift);
@@ -480,10 +596,29 @@ fn clip_tile(ui: &mut egui::Ui, thumbs: &crate::thumbs::Thumbs, c: &ClipEntry, w
             ui.close();
         }
         ui.separator();
-        if ui.button(RichText::new(format!("{}  Delete", icon::TRASH)).color(theme::RED_TEXT)).clicked() {
+        if ui.button(RichText::new(format!("{}  Delete", icon::TRASH)).color(theme::red_text())).clicked() {
             a.delete = true;
             ui.close();
         }
     });
     a
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::thumbs::Tags;
+    #[test]
+    fn games_come_from_tags_even_after_a_rename() {
+        let tags = |g: Option<&str>, s: Option<&str>| Some(Tags { game: g.map(Into::into), source: s.map(Into::into) });
+        let renamed = Path::new("/c/Insane flick_2026-12-15_01-11-08.mp4");
+        assert_eq!(clip_game(tags(Some("Deadlock"), Some("Monitor 1")), renamed).as_deref(), Some("Deadlock"));
+        assert_eq!(clip_game(tags(None, Some("Monitor 1")), renamed), None);
+        assert_eq!(clip_game(tags(None, None), Path::new("/c/Deadlock_2026-12-15_01-11-08.mp4")).as_deref(), Some("Deadlock"));
+        assert_eq!(clip_game(tags(None, None), Path::new("/c/Replay_2026-12-15_01-11-08.mp4")), None);
+        assert_eq!(clip_game(None, renamed), None);
+        let (v, other) = count_games([Some("B"), Some("A"), None, Some("C"), Some("C")].into_iter());
+        assert_eq!(v, [("C".to_string(), 2), ("A".to_string(), 1), ("B".to_string(), 1)]);
+        assert_eq!(other, 1);
+    }
 }
