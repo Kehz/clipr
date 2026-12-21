@@ -50,7 +50,7 @@ impl Thumbs {
                 };
                 let state = match tools.and_then(|t| make(&t, &path)) {
                     Some((img, dur, tags)) => {
-                        let ci = egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
+                        let ci = crate::preview_video::opaque_image(img.width() as usize, img.height() as usize, img.into_raw());
                         State::Ready(ci, dur, tags)
                     }
                     None => State::Failed,

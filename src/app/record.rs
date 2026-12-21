@@ -68,7 +68,7 @@ impl ClipApp {
                 let (slot, busy, ctx) = (self.live.pending.clone(), self.live.busy.clone(), ctx.clone());
                 std::thread::spawn(move || {
                     if let Ok(img) = ffmpeg::frame_from_ts(&tools, ts, 960) {
-                        let ci = egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
+                        let ci = crate::preview_video::opaque_image(img.width() as usize, img.height() as usize, img.into_raw());
                         *slot.lock().unwrap() = Some(ci);
                         ctx.request_repaint();
                     }

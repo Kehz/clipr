@@ -346,26 +346,47 @@ pub fn frame_rgba(tools: &Tools, file: &Path, t: f64, w: u32, h: u32) -> Result<
 }
 
 /// Decode the first picture of an in-memory MPEG-TS chunk (the live preview), `width` px wide.
-pub fn frame_from_ts(tools: &Tools, ts: Vec<u8>, width: u32) -> Result<image::RgbaImage> {
-    use std::io::Write;
+/// `parts` are written one after another. Comes back as PAM (raw RGBA behind a tiny text
+/// header with the size), so there's no PNG to encode and decode again.
+pub fn frame_from_ts(tools: &Tools, parts: Vec<std::sync::Arc<[u8]>>, width: u32) -> Result<image::RgbaImage> {
+    use std::io::{Read, Write};
     let mut child = tools
         .ffmpeg()
-        .args(["-f", "mpegts", "-i", "pipe:0", "-an", "-frames:v", "1", "-threads", "2"])
-        .args(["-vf", &format!("scale={width}:-2"), "-f", "image2pipe", "-c:v", "png", "pipe:1"])
+        .args(["-skip_frame", "nokey", "-f", "mpegts", "-i", "pipe:0", "-an", "-frames:v", "1", "-threads", "2"])
+        .args(["-vf", &format!("scale={width}:-2"), "-pix_fmt", "rgba", "-f", "image2pipe", "-c:v", "pam", "pipe:1"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
     let mut stdin = child.stdin.take().ok_or_else(|| anyhow!("no stdin"))?;
     let writer = std::thread::spawn(move || {
-        let _ = stdin.write_all(&ts); // ffmpeg may close early once it has its frame
+        for p in &parts {
+            if stdin.write_all(p).is_err() {
+                break; // ffmpeg closes early once it has its frame
+            }
+        }
     });
-    let out = child.wait_with_output()?;
+    let mut buf = Vec::new();
+    child.stdout.take().ok_or_else(|| anyhow!("no stdout"))?.read_to_end(&mut buf)?;
+    let _ = child.wait();
     let _ = writer.join();
-    if out.stdout.is_empty() {
+    if buf.is_empty() {
         return Err(anyhow!("no picture in the buffer yet"));
     }
-    Ok(image::load_from_memory_with_format(&out.stdout, image::ImageFormat::Png)?.to_rgba8())
+    parse_pam_rgba(buf)
+}
+
+/// An RGBA PAM image ("P7" header, then raw pixels) as an RgbaImage, without copying the pixels.
+fn parse_pam_rgba(mut buf: Vec<u8>) -> Result<image::RgbaImage> {
+    const END: &[u8] = b"ENDHDR\n";
+    let end = buf.windows(END.len()).position(|w| w == END).ok_or_else(|| anyhow!("bad picture header"))? + END.len();
+    let head = String::from_utf8_lossy(&buf[..end]).to_string();
+    let field = |k: &str| head.lines().find_map(|l| l.strip_prefix(k)).and_then(|v| v.trim().parse::<u32>().ok());
+    let (w, h, d) = (field("WIDTH "), field("HEIGHT "), field("DEPTH "));
+    let (Some(w), Some(h), Some(4)) = (w, h, d) else { return Err(anyhow!("unexpected picture format")) };
+    buf.drain(..end);
+    buf.truncate((w * h * 4) as usize);
+    image::RgbaImage::from_raw(w, h, buf).ok_or_else(|| anyhow!("picture too short"))
 }
 
 /// Escape a path for use inside a single-quoted entry of an ffmpeg concat list.

@@ -723,9 +723,10 @@ dependencies = [
 
 [[package]]
 name = "clipr"
-version = "0.8.6"
+version = "0.9.0"
 dependencies = [
  "anyhow",
+ "bytemuck",
  "chrono",
  "cpal",
  "crossbeam-channel",

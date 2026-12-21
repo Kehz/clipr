@@ -226,7 +226,7 @@ impl ClipApp {
                     };
                     let count = (dur.ceil() as u32).clamp(8, 80);
                     if let Ok(img) = ffmpeg::thumb_strip(&tools, &file, dur, count, 72) {
-                        let ci = egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
+                        let ci = crate::preview_video::opaque_image(img.width() as usize, img.height() as usize, img.into_raw());
                         slot.lock().unwrap().insert(file, Some(ci));
                         ctx.request_repaint();
                     }

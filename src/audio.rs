@@ -550,11 +550,14 @@ fn feed(
     let max_gap = rate * MAX_GAP_MS / 1000;
     let mut start = Instant::now();
     let mut written: u64 = 0;
-    let mut out: Vec<[f32; 2]> = Vec::new();
+    // One buffer per source, reused every pass (no allocations in the steady state).
+    let mut per_src: Vec<Vec<[f32; 2]>> = vec![Vec::new(); n_src];
     let max_backlog = rate * MAX_BACKLOG_MS / 1000 * out_ch as u64 * 4; // bytes
     let mut backlog_full = false;
 
     while !stop.load(Ordering::Relaxed) {
+        // 5 ms passes: devices deliver every ~10 ms, and waking at the same rate as them
+        // lines up badly (tested: 10 ms passes glitch the mic several times more often).
         std::thread::sleep(Duration::from_millis(5));
         let mut target = (start.elapsed().as_secs_f64() * rate as f64) as u64 + lead;
         if target <= written {
@@ -597,11 +600,14 @@ fn feed(
         }
 
         let mut bytes = pipe.buffer(n as usize * out_ch * 4);
-        let mut per_src: Vec<Vec<[f32; 2]>> = Vec::with_capacity(n_src);
-        for r in rs.iter_mut() {
+        for (k, r) in rs.iter_mut().enumerate() {
+            let out = &mut per_src[k];
             out.clear();
             let avail = r.ring.rx.slots();
-            let Ok(chunk) = r.ring.rx.read_chunk(avail) else { continue };
+            let Ok(chunk) = r.ring.rx.read_chunk(avail) else {
+                out.resize(n as usize, [0.0, 0.0]);
+                continue;
+            };
             let (s1, s2) = chunk.as_slices();
             let get = |i: usize| if i < s1.len() { s1.get(i) } else { s2.get(i - s1.len()) };
             for j in 0..n {
@@ -627,7 +633,7 @@ fn feed(
             }
             chunk.commit(consumed);
             if let Some(d) = r.denoise.as_mut() {
-                d.process(&mut out);
+                d.process(out);
             }
             if r.gain != 1.0 {
                 for f in out.iter_mut() {
@@ -636,10 +642,9 @@ fn feed(
                 }
             }
             let peak = out.iter().fold(0.0f32, |m, f| m.max(f[0].abs()).max(f[1].abs()));
-            if let Some(l) = levels.get(per_src.len()) {
+            if let Some(l) = levels.get(k) {
                 l.fetch_max(peak.to_bits(), Ordering::Relaxed); // positive f32 bits order like the values
             }
-            per_src.push(out.clone());
         }
         for j in 0..n as usize {
             for s in &per_src {

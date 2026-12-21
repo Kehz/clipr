@@ -69,6 +69,42 @@ struct ClipEntry {
     selected: bool,
     /// Made with the editor (lives in the Edited folder, or named *_edit).
     edited: bool,
+    /// Worked out once (see `labels`), not on every frame.
+    title: String,
+    /// Lowercase title + file name, for the search box.
+    search: String,
+    /// "Today, 1:11 AM".
+    when: String,
+    /// Group heading: "Today", "Yesterday", "Mon, Dec 12".
+    day: String,
+}
+
+impl ClipEntry {
+    fn new(path: PathBuf, size: u64, modified: SystemTime, selected: bool, edited: bool) -> Self {
+        let mut c = Self {
+            path,
+            size,
+            modified,
+            selected,
+            edited,
+            title: String::new(),
+            search: String::new(),
+            when: String::new(),
+            day: String::new(),
+        };
+        c.labels();
+        c
+    }
+
+    /// (Re)make the text shown for this clip. "Today"/"Yesterday" change at midnight, so the
+    /// Clips tab calls this again when the date changes.
+    fn labels(&mut self) {
+        self.title = record::clip_title(&self.path);
+        let file = self.path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+        self.search = format!("{}\n{file}", self.title.to_lowercase());
+        self.when = record::clip_when(&self.path);
+        self.day = clips::day_label(self.modified);
+    }
 }
 
 /// Subfolder of the clips folder that editor exports go to.
@@ -167,6 +203,8 @@ pub struct ClipApp {
     in_devices: Vec<String>,
     // clips + editor
     clips: Vec<ClipEntry>,
+    /// The date the clips' "Today"/"Yesterday" labels were made for.
+    clips_labels_day: Option<chrono::NaiveDate>,
     /// Clips waiting for the user to confirm deletion.
     pending_delete: Option<Vec<PathBuf>>,
     /// Which sub-tab of Clips is showing: false = Recordings, true = Edited.
@@ -332,6 +370,7 @@ impl ClipApp {
             out_devices: audio::list_devices(Kind::System),
             in_devices: audio::list_devices(Kind::Mic),
             clips: Vec::new(),
+            clips_labels_day: None,
             pending_delete: None,
             clips_edited_view: false,
             rec_started: None,
@@ -1294,18 +1333,14 @@ impl ClipApp {
                     continue;
                 }
                 if let Ok(m) = e.metadata() {
-                    v.push(ClipEntry {
-                        selected: selected.contains(&p),
-                        edited: is_edited(&p, &dir),
-                        path: p,
-                        size: m.len(),
-                        modified: m.modified().unwrap_or(SystemTime::UNIX_EPOCH),
-                    });
+                    let (sel, ed) = (selected.contains(&p), is_edited(&p, &dir));
+                    v.push(ClipEntry::new(p, m.len(), m.modified().unwrap_or(SystemTime::UNIX_EPOCH), sel, ed));
                 }
             }
         }
         v.sort_by_key(|c| std::cmp::Reverse(c.modified));
         self.clips = v;
+        self.clips_labels_day = Some(chrono::Local::now().date_naive());
     }
 
     fn open_in_editor(&mut self, files: &[PathBuf], append: bool) {
@@ -1401,8 +1436,7 @@ fn spawn_preview_worker(detect: Detect, ctx: egui::Context) -> (Sender<FrameReq>
             };
             let (file, t, generation, w, h) = req;
             if let Ok(img) = ffmpeg::frame_rgba(&tools, &file, t, w, h) {
-                let size = [img.width() as usize, img.height() as usize];
-                let ci = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
+                let ci = crate::preview_video::opaque_image(img.width() as usize, img.height() as usize, img.into_raw());
                 *out.lock().unwrap() = Some((generation, ci));
                 ctx.request_repaint();
             }

@@ -32,6 +32,16 @@ pub struct Seg {
     pub src_h: u32,
 }
 
+/// A video frame (RGBA, always opaque) as an egui image without a pass over every pixel:
+/// the bytes are reused as the image's pixels (opaque colours are the same premultiplied or not).
+pub fn opaque_image(w: usize, h: usize, mut rgba: Vec<u8>) -> egui::ColorImage {
+    rgba.truncate(w * h * 4);
+    match bytemuck::allocation::try_cast_vec::<u8, egui::Color32>(rgba) {
+        Ok(pixels) => egui::ColorImage::new([w, h], pixels),
+        Err((_, rgba)) => egui::ColorImage::from_rgba_premultiplied([w, h], &rgba),
+    }
+}
+
 type Frames = Arc<Mutex<VecDeque<(f64, egui::ColorImage)>>>;
 
 pub struct VideoPreview {
@@ -63,9 +73,10 @@ impl VideoPreview {
                 let Ok(mut child) = child else { continue };
                 let mut out = child.stdout.take().unwrap();
                 let size = (w * h * 4) as usize;
-                let mut buf = vec![0u8; size];
                 let mut k = 0u64;
                 loop {
+                    // a fresh buffer per frame: it becomes the frame's pixels, uncopied
+                    let mut buf = vec![0u8; size];
                     if out.read_exact(&mut buf).is_err() {
                         break;
                     }
@@ -77,7 +88,7 @@ impl VideoPreview {
                         }
                         std::thread::sleep(Duration::from_millis(5));
                     }
-                    let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &buf);
+                    let img = opaque_image(w as usize, h as usize, buf);
                     f.lock().unwrap().push_back((seg.tl_start + k as f64 / PREVIEW_FPS, img));
                     ctx.request_repaint();
                     k += 1;

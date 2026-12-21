@@ -18,7 +18,7 @@ use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -43,23 +43,30 @@ pub enum Event {
     Restart(String),
 }
 
-/// One keyframe-to-keyframe stretch of the stream (≈1 s).
-struct Chunk {
-    bytes: Vec<u8>,
-}
+/// One finished keyframe-to-keyframe stretch of the stream (≈1 s). Never changes once closed,
+/// so saving a clip or the live preview can share it instead of copying it.
+pub type Chunk = Arc<[u8]>;
 
+/// A manual recording, written straight to a (fragmented) .mp4 by a second FFmpeg as it
+/// comes in: no temp file, nothing to remux at the end, and the file stays playable even if
+/// Clipr or the PC goes down mid-recording.
 struct ManualRec {
+    /// Where FFmpeg writes while recording (`<final>.part`, so the Clips list ignores it).
+    part: PathBuf,
+    /// The finished file.
     path: PathBuf,
-    /// Starts the final file name ("Recording" if None).
-    name: Option<String>,
-    /// The game, kept in the file's tags.
-    game: Option<String>,
-    file: std::io::BufWriter<std::fs::File>,
+    /// Stream data for the writer thread (`None` once finishing).
+    tx: Option<crossbeam_channel::Sender<Vec<u8>>>,
+    /// Feeds FFmpeg; returns its exit status and the end of its error output.
+    writer: JoinHandle<Result<()>>,
 }
 
 #[derive(Default)]
 struct Buffer {
+    /// Finished chunks, oldest first.
     chunks: VecDeque<Chunk>,
+    /// The chunk being filled (starts at the newest keyframe).
+    cur: Option<Vec<u8>>,
     /// Latest PAT/PMT packets, put in front of every saved clip so it opens cleanly.
     pat: Option<[u8; TS]>,
     pmt: Option<[u8; TS]>,
@@ -92,11 +99,23 @@ struct Inner {
     buf: Mutex<Buffer>,
     reader: Mutex<Option<JoinHandle<()>>>,
     bytes_in: AtomicU64,
+    /// Size of the replay buffer and how many finished chunks it holds, kept up to date by the
+    /// reader so the UI can show them without taking the buffer lock every frame.
+    buf_bytes: AtomicU64,
+    buf_chunks: AtomicU32,
+    /// A manual recording is running (mirrors `buf.manual`, readable without the lock).
+    manual_on: AtomicBool,
     /// Audio track names, re-applied when remuxing (MPEG-TS can't store them).
     track_titles: Vec<String>,
+    /// The screen capture resizes on the GPU (`gpu_resize`); if FFmpeg fails right away with
+    /// that, the next start goes back to the CPU path.
+    gpu_scale: bool,
     stopping: AtomicBool,
     exited: AtomicBool,
 }
+
+/// Set when FFmpeg couldn't resize in the screen capture on this PC: later captures use the CPU path.
+static GPU_SCALE_FAILED: AtomicBool = AtomicBool::new(false);
 
 const AUDIO_SYSTEM: &str = "system audio";
 const AUDIO_MIC: &str = "microphone";
@@ -119,6 +138,7 @@ impl Recorder {
     pub fn start(tools: Tools, cfg: Config, encoder: String, events: Sender<Event>) -> Result<Self> {
         let _ = std::fs::remove_dir_all(cfg.temp_dir()); // leftovers from older versions
         std::fs::create_dir_all(&cfg.output_dir).context("creating output folder")?;
+        recover_parts(&cfg.output_dir);
 
         // Open audio first: FFmpeg needs to know each stream's rate/channels.
         let mut audio = Vec::new();
@@ -134,7 +154,9 @@ impl Recorder {
 
         let source = pick_video_source(&tools, &cfg)?;
         let _ = events.send(Event::Info(format!("Video capture: {}", source.describe())));
-        let args = build_capture_args(&cfg, &encoder, &specs, &source);
+        let resize = gpu_resize(&cfg, &source);
+        let gpu_scale = resize.is_some();
+        let args = build_capture_args(&cfg, &encoder, &specs, &source, resize);
         let _ = events.send(Event::Info(format!("ffmpeg {}", args.join(" "))));
         let track_titles = track_titles(&cfg, &specs);
         let mut child = ffmpeg::quiet(&tools.ffmpeg)
@@ -186,7 +208,11 @@ impl Recorder {
             buf: Mutex::new(Buffer::default()),
             reader: Mutex::new(None),
             bytes_in: AtomicU64::new(0),
+            buf_bytes: AtomicU64::new(0),
+            buf_chunks: AtomicU32::new(0),
+            manual_on: AtomicBool::new(false),
             track_titles,
+            gpu_scale,
             stopping: AtomicBool::new(false),
             exited: AtomicBool::new(false),
         });
@@ -207,25 +233,20 @@ impl Recorder {
 
     /// Bytes of video+audio currently held in memory for the replay buffer.
     pub fn buffer_bytes(&self) -> u64 {
-        self.inner.buf.lock().unwrap().chunks.iter().map(|c| c.bytes.len() as u64).sum()
+        self.inner.buf_bytes.load(Ordering::Relaxed)
     }
 
     /// Roughly how many seconds the replay buffer holds (one chunk ≈ one second).
     pub fn buffered_secs(&self) -> u32 {
-        let n = self.inner.buf.lock().unwrap().chunks.len().saturating_sub(1) as u32;
-        n.min(self.inner.cfg.replay_seconds)
+        self.inner.buf_chunks.load(Ordering::Relaxed).min(self.inner.cfg.replay_seconds)
     }
 
-    /// The newest complete keyframe chunk, playable on its own (for the live preview).
-    pub fn latest_chunk(&self) -> Option<Vec<u8>> {
+    /// The newest complete keyframe chunk, playable on its own (for the live preview):
+    /// the stream header, then the chunk. Shared, not copied.
+    pub fn latest_chunk(&self) -> Option<Vec<Chunk>> {
         let b = self.inner.buf.lock().unwrap();
-        let n = b.chunks.len();
-        if n < 2 {
-            return None;
-        }
-        let mut out = b.header();
-        out.extend_from_slice(&b.chunks[n - 2].bytes);
-        Some(out)
+        let last = b.chunks.back()?.clone();
+        Some(vec![b.header().into(), last])
     }
 
     /// Peak level (0..1) of each audio source since the last call: (is_mic, level).
@@ -236,7 +257,7 @@ impl Recorder {
     }
 
     pub fn is_manual(&self) -> bool {
-        self.inner.buf.lock().unwrap().manual.is_some()
+        self.inner.manual_on.load(Ordering::Relaxed)
     }
 
     /// Notices if FFmpeg dies or never produces anything.
@@ -252,6 +273,10 @@ impl Recorder {
                     inner.exited.store(true, Ordering::Relaxed);
                     if !inner.stopping.load(Ordering::Relaxed) {
                         let tail = inner.stderr_tail.lock().unwrap().join("\n");
+                        if inner.gpu_scale && started.elapsed() < Duration::from_secs(15) {
+                            gpu_scale_failed(&inner, &tail);
+                            return;
+                        }
                         let _ = inner.events.send(Event::Error(format!(
                             "Capture stopped unexpectedly ({st}).\n{}",
                             if tail.is_empty() { "No output from FFmpeg.".into() } else { tail }
@@ -269,6 +294,10 @@ impl Recorder {
                 if !warned && started.elapsed() > Duration::from_secs(8) && inner.bytes_in.load(Ordering::Relaxed) == 0 {
                     warned = true; // nothing after 8 s: almost always a capture/encoder problem
                     let tail = inner.stderr_tail.lock().unwrap().join("\n");
+                    if inner.gpu_scale && !inner.stopping.load(Ordering::Relaxed) {
+                        gpu_scale_failed(&inner, &tail);
+                        continue; // the restart stops this capture
+                    }
                     let _ = inner.events.send(Event::Error(format!(
                         "FFmpeg isn't producing video.\n{}",
                         if tail.is_empty() { "(no error output)".into() } else { tail }
@@ -286,20 +315,24 @@ impl Recorder {
             // Let the encoder catch up so the clip includes the moment the hotkey was pressed.
             std::thread::sleep(Duration::from_millis(400));
             let r = (|| -> Result<PathBuf> {
-                let bytes = {
+                // Only the chunk list is copied while the reader waits; the video itself is
+                // shared (plus the newest, unfinished chunk: under a second of it).
+                let parts: Vec<Chunk> = {
                     let b = inner.buf.lock().unwrap();
-                    let n = (inner.cfg.replay_seconds / SEGMENT_SECS) as usize + 1; // + the newest, partial chunk
+                    let n = (inner.cfg.replay_seconds / SEGMENT_SECS) as usize;
                     let skip = b.chunks.len().saturating_sub(n);
-                    let mut out = b.header();
-                    for c in b.chunks.iter().skip(skip) {
-                        out.extend_from_slice(&c.bytes);
+                    let mut v: Vec<Chunk> = Vec::with_capacity(n + 2);
+                    v.push(b.header().into());
+                    v.extend(b.chunks.iter().skip(skip).cloned());
+                    if let Some(c) = &b.cur {
+                        v.push(c.as_slice().into());
                     }
-                    out
+                    v
                 };
-                if bytes.len() < TS * 50 {
+                if parts.iter().map(|p| p.len()).sum::<usize>() < TS * 50 {
                     return Err(anyhow!("buffer is empty, nothing recorded yet"));
                 }
-                remux(&inner, Input::Bytes(bytes), name.as_deref().unwrap_or("Replay"), game.as_deref())
+                remux(&inner, parts, name.as_deref().unwrap_or("Replay"), game.as_deref())
             })();
             report(&inner, r);
         });
@@ -308,16 +341,68 @@ impl Recorder {
     /// Start writing the stream to a file (from the current keyframe chunk on).
     pub fn begin_manual(&self, name: Option<String>, game: Option<String>) {
         let r = (|| -> Result<()> {
-            let dir = self.inner.cfg.temp_dir();
-            std::fs::create_dir_all(&dir)?;
-            let path = dir.join(format!("recording_{}.ts", chrono::Local::now().format("%Y%m%d_%H%M%S")));
-            let mut file = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&path)?);
-            let mut b = self.inner.buf.lock().unwrap();
-            file.write_all(&b.header())?;
-            if let Some(c) = b.chunks.back() {
-                file.write_all(&c.bytes)?;
+            let inner = &self.inner;
+            let prefix = name.as_deref().unwrap_or("Recording");
+            let path = inner.cfg.output_dir.join(format!("{prefix}_{}.mp4", chrono::Local::now().format("%Y-%m-%d_%H-%M-%S")));
+            let part = part_path(&path);
+            let mut child = inner
+                .tools
+                .ffmpeg()
+                .args(["-f", "mpegts", "-i", "pipe:0", "-map", "0", "-c", "copy", "-bsf:a", "aac_adtstoasc", "-f", "mp4"])
+                // Fragmented: written as it goes, playable at any point. delay_moov waits for
+                // the first fragment so the codec headers from the stream are in the file.
+                .args(["-movflags", "+frag_keyframe+empty_moov+delay_moov+default_base_moof"])
+                .args(ffmpeg::mp4_tag_args(&inner.encoder))
+                .args(title_args(&inner.track_titles))
+                .args(ffmpeg::clip_tag_args(game.as_deref(), Some(&capture_label(&inner.cfg))))
+                .arg(&part)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .context("starting ffmpeg")?;
+            let stdin = child.stdin.take().ok_or_else(|| anyhow!("no ffmpeg input pipe"))?;
+            let err = child.stderr.take().map(|e| {
+                std::thread::spawn(move || {
+                    // keep reading (a full pipe would stall FFmpeg), remember the last lines
+                    let mut tail: VecDeque<String> = VecDeque::new();
+                    for line in BufReader::new(e).lines().map_while(Result::ok) {
+                        tail.push_back(line);
+                        if tail.len() > 20 {
+                            tail.pop_front();
+                        }
+                    }
+                    Vec::from(tail).join("\n")
+                })
+            });
+            let (tx, rx) = crossbeam_channel::unbounded::<Vec<u8>>();
+            // Its own thread, so a slow disk never holds up the capture.
+            let writer = std::thread::spawn(move || -> Result<()> {
+                let mut w = std::io::BufWriter::with_capacity(1 << 20, stdin);
+                let mut ok = true;
+                for buf in rx {
+                    ok = ok && w.write_all(&buf).is_ok();
+                }
+                ok = w.flush().is_ok() && ok;
+                drop(w); // closing the pipe lets FFmpeg finish the file
+                let st = child.wait()?;
+                let msg = err.and_then(|h| h.join().ok()).unwrap_or_default();
+                if !st.success() || !ok {
+                    return Err(anyhow!(
+                        "{}",
+                        if msg.trim().is_empty() { format!("ffmpeg exited with {st}") } else { msg.trim().to_string() }
+                    ));
+                }
+                Ok(())
+            });
+            let mut b = inner.buf.lock().unwrap();
+            let mut first = b.header();
+            if let Some(c) = &b.cur {
+                first.extend_from_slice(c);
             }
-            b.manual = Some(ManualRec { path, file, name, game });
+            let _ = tx.send(first);
+            b.manual = Some(ManualRec { part, path, tx: Some(tx), writer });
+            inner.manual_on.store(true, Ordering::Relaxed);
             Ok(())
         })();
         let _ = self.inner.events.send(match r {
@@ -331,9 +416,9 @@ impl Recorder {
         let inner = self.inner.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(400)); // include the last moment
-            let m = inner.buf.lock().unwrap().manual.take();
+            let m = take_manual(&inner);
             if let Some(m) = m {
-                report(&inner, finish_manual(&inner, m));
+                report(&inner, finish_manual(m));
             }
         });
     }
@@ -372,23 +457,72 @@ impl Recorder {
                 f.stop();
             }
             inner.exited.store(true, Ordering::Relaxed);
-            let m = inner.buf.lock().unwrap().manual.take();
+            let m = take_manual(&inner);
             if let Some(m) = m {
-                report(&inner, finish_manual(&inner, m));
+                report(&inner, finish_manual(m));
             }
-            inner.buf.lock().unwrap().chunks.clear(); // free the RAM
+            {
+                let mut b = inner.buf.lock().unwrap(); // free the RAM
+                b.chunks.clear();
+                b.cur = None;
+            }
+            inner.buf_bytes.store(0, Ordering::Relaxed);
+            inner.buf_chunks.store(0, Ordering::Relaxed);
             let _ = inner.events.send(Event::Stopped);
         });
     }
 }
 
+/// FFmpeg couldn't scale on the GPU here: remember that and restart the capture on the CPU path.
+fn gpu_scale_failed(inner: &Inner, ffmpeg_said: &str) {
+    GPU_SCALE_FAILED.store(true, Ordering::Relaxed);
+    crate::logfile::write(&format!("GPU resizing in the screen capture failed, using the CPU instead:\n{ffmpeg_said}"), true);
+    let _ = inner.events.send(Event::Restart("GPU scaling didn't work on this PC: restarting the capture with CPU scaling.".into()));
+}
+
+/// Where a manual recording is written until it's finished.
+fn part_path(path: &std::path::Path) -> PathBuf {
+    let mut s = path.as_os_str().to_owned();
+    s.push(".part");
+    PathBuf::from(s)
+}
+
+fn take_manual(inner: &Inner) -> Option<ManualRec> {
+    let m = inner.buf.lock().unwrap().manual.take();
+    inner.manual_on.store(false, Ordering::Relaxed);
+    m
+}
+
+/// Recordings left as `.mp4.part` (Clipr or the PC went down mid-recording) are playable
+/// (fragmented MP4): give them their real name so they show up with the other clips.
+fn recover_parts(dir: &std::path::Path) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
+        if let Some(real) = name.strip_suffix(".part")
+            && real.to_lowercase().ends_with(".mp4")
+        {
+            if e.metadata().map(|m| m.len()).unwrap_or(0) == 0 {
+                let _ = std::fs::remove_file(&p);
+            } else if !dir.join(real).exists() {
+                let _ = std::fs::rename(&p, dir.join(real)); // fails (and is skipped) if still open
+            }
+        }
+    }
+}
+
 /// Read FFmpeg's MPEG-TS output, split it into keyframe chunks, and tee it to a manual recording.
 fn read_stream(inner: &Inner, mut out: impl Read) {
-    let keep = (inner.cfg.replay_seconds / SEGMENT_SECS) as usize + 3;
+    // finished chunks to keep (the clip takes `replay_seconds` of them plus the unfinished one)
+    let keep = (inner.cfg.replay_seconds / SEGMENT_SECS) as usize + 2;
     let mut pending: Vec<u8> = Vec::with_capacity(TS * 1024);
     let mut buf = vec![0u8; TS * 512];
     let mut last_split = Instant::now();
     let mut saw_keyframe_flag = false;
+    // Size for the next chunk's buffer: a little over the last one, so it rarely has to grow.
+    let mut next_cap: usize = 1 << 20;
+    let mut done_bytes: u64 = 0;
     loop {
         let n = match out.read(&mut buf) {
             Ok(0) | Err(_) => break,
@@ -397,11 +531,13 @@ fn read_stream(inner: &Inner, mut out: impl Read) {
         inner.bytes_in.fetch_add(n as u64, Ordering::Relaxed);
         pending.extend_from_slice(&buf[..n]);
         // resync if we ever lose packet alignment
-        while !pending.is_empty() && pending[0] != 0x47 {
-            pending.remove(0);
+        if pending.first().is_some_and(|&x| x != 0x47) {
+            let k = pending.iter().position(|&x| x == 0x47).unwrap_or(pending.len());
+            pending.drain(..k);
         }
         let whole = pending.len() / TS * TS;
-        let mut b = inner.buf.lock().unwrap();
+        let mut guard = inner.buf.lock().unwrap();
+        let b = &mut *guard;
         let mut start = 0;
         for i in (0..whole).step_by(TS) {
             let p = &pending[i..i + TS];
@@ -417,29 +553,32 @@ fn read_stream(inner: &Inner, mut out: impl Read) {
             let key = pid == PID_VIDEO && rai;
             saw_keyframe_flag |= key;
             let split = key || (!saw_keyframe_flag && last_split.elapsed() >= Duration::from_secs(SEGMENT_SECS as u64));
-            if split || b.chunks.is_empty() {
-                if let Some(c) = b.chunks.back_mut() {
-                    c.bytes.extend_from_slice(&pending[start..i]);
+            if split || b.cur.is_none() {
+                if let Some(mut c) = b.cur.take() {
+                    c.extend_from_slice(&pending[start..i]);
+                    next_cap = (c.len() + c.len() / 4).max(64 << 10);
+                    done_bytes += c.len() as u64;
+                    b.chunks.push_back(Chunk::from(c)); // exact size: no spare capacity held
+                    while b.chunks.len() > keep {
+                        if let Some(old) = b.chunks.pop_front() {
+                            done_bytes -= old.len() as u64;
+                        }
+                    }
                 }
                 start = i;
-                b.chunks.push_back(Chunk { bytes: Vec::with_capacity(1 << 20) });
+                b.cur = Some(Vec::with_capacity(next_cap));
                 last_split = Instant::now();
-                // Drop old chunks unless a manual recording still needs... (it writes to disk, so no)
-                while b.chunks.len() > keep {
-                    b.chunks.pop_front();
-                }
             }
         }
-        if let Some(c) = b.chunks.back_mut() {
-            c.bytes.extend_from_slice(&pending[start..whole]);
+        if let Some(c) = b.cur.as_mut() {
+            c.extend_from_slice(&pending[start..whole]);
         }
-        if let Some(m) = b.manual.as_mut()
-            && let Err(e) = m.file.write_all(&pending[..whole])
-        {
-            let _ = inner.events.send(Event::Error(format!("Recording write failed: {e}")));
-            b.manual = None;
+        if let Some(tx) = b.manual.as_ref().and_then(|m| m.tx.as_ref()) {
+            let _ = tx.send(pending[..whole].to_vec());
         }
-        drop(b);
+        inner.buf_chunks.store(b.chunks.len() as u32, Ordering::Relaxed);
+        inner.buf_bytes.store(done_bytes + b.cur.as_ref().map_or(0, |c| c.len() as u64), Ordering::Relaxed);
+        drop(guard);
         pending.drain(..whole);
     }
 }
@@ -451,50 +590,46 @@ fn report(inner: &Inner, r: Result<PathBuf>) {
     });
 }
 
-fn finish_manual(inner: &Inner, mut m: ManualRec) -> Result<PathBuf> {
-    m.file.flush()?;
-    drop(m.file);
-    let r = remux(inner, Input::File(m.path.clone()), m.name.as_deref().unwrap_or("Recording"), m.game.as_deref());
-    let _ = std::fs::remove_file(&m.path);
-    r
-}
-
-enum Input {
-    Bytes(Vec<u8>),
-    File(PathBuf),
+/// Let the recording's FFmpeg finish the file, then give it its real name.
+fn finish_manual(mut m: ManualRec) -> Result<PathBuf> {
+    drop(m.tx.take()); // no more data: the writer closes FFmpeg's input
+    let r = m.writer.join().unwrap_or_else(|_| Err(anyhow!("recording writer panicked")));
+    let has_data = std::fs::metadata(&m.part).map(|x| x.len() > 0).unwrap_or(false);
+    if has_data {
+        std::fs::rename(&m.part, &m.path).context("renaming the finished recording")?;
+    } else {
+        let _ = std::fs::remove_file(&m.part);
+    }
+    r.map(|()| m.path)
 }
 
 /// MPEG-TS → .mp4 by stream copy (no re-encode), restoring the audio track names.
 /// The game and what was captured go in the file's tags, so they survive renaming the clip.
-fn remux(inner: &Inner, input: Input, prefix: &str, game: Option<&str>) -> Result<PathBuf> {
+fn remux(inner: &Inner, parts: Vec<Chunk>, prefix: &str, game: Option<&str>) -> Result<PathBuf> {
     let name = format!("{prefix}_{}.mp4", chrono::Local::now().format("%Y-%m-%d_%H-%M-%S"));
     let out = inner.cfg.output_dir.join(name);
-    let mut cmd = inner.tools.ffmpeg();
-    cmd.args(["-f", "mpegts", "-i"]);
-    match &input {
-        Input::Bytes(_) => cmd.arg("pipe:0"),
-        Input::File(p) => cmd.arg(p),
-    };
-    cmd.args(["-map", "0", "-c", "copy", "-movflags", "+faststart"])
+    let mut child = inner
+        .tools
+        .ffmpeg()
+        .args(["-f", "mpegts", "-i", "pipe:0", "-map", "0", "-c", "copy", "-movflags", "+faststart"])
         .args(ffmpeg::mp4_tag_args(&inner.encoder))
         .args(title_args(&inner.track_titles))
         .args(ffmpeg::clip_tag_args(game, Some(&capture_label(&inner.cfg))))
         .arg(&out)
+        .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    let o = match input {
-        Input::Bytes(bytes) => {
-            let mut child = cmd.stdin(Stdio::piped()).spawn()?;
-            let mut stdin = child.stdin.take().unwrap();
-            let w = std::thread::spawn(move || {
-                let _ = stdin.write_all(&bytes);
-            });
-            let o = child.wait_with_output()?;
-            let _ = w.join();
-            o
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdin = child.stdin.take().unwrap();
+    let w = std::thread::spawn(move || {
+        for p in &parts {
+            if stdin.write_all(p).is_err() {
+                break;
+            }
         }
-        Input::File(_) => cmd.output()?,
-    };
+    });
+    let o = child.wait_with_output()?;
+    let _ = w.join();
     if !o.status.success() {
         let _ = std::fs::remove_file(&out);
         return Err(anyhow!("{}", String::from_utf8_lossy(&o.stderr).trim()));
@@ -548,6 +683,25 @@ fn has_gfxcapture(tools: &Tools) -> bool {
     })
 }
 
+/// When recording below native resolution from a whole monitor: the size to have Windows
+/// Graphics Capture deliver frames at (resized on the GPU, keeping the monitor's shape), so
+/// full-size frames are never copied to the CPU just to be shrunk there. With NVENC/AMF the
+/// frames then go straight to the encoder. `None`: resize on the CPU as before.
+/// (FFmpeg's `scale_d3d11` would also do this, but fails to create its texture on NVIDIA here.)
+fn gpu_resize(cfg: &Config, source: &VideoSource) -> Option<(u32, u32)> {
+    let VideoSource::Wgc { monitor: Some(m), .. } = source else { return None };
+    if cfg.output_height == 0 || GPU_SCALE_FAILED.load(Ordering::Relaxed) {
+        return None;
+    }
+    let mon = crate::winutil::list_monitors().into_iter().nth(*m as usize)?;
+    if mon.width <= 0 || mon.height <= 0 || cfg.output_height as i32 >= mon.height {
+        return None; // not shrinking: nothing to gain
+    }
+    let h = cfg.output_height & !1;
+    let w = ((h as f64 * mon.width as f64 / mon.height as f64 / 2.0).round() as u32 * 2).max(2);
+    Some((w, h))
+}
+
 fn pick_video_source(tools: &Tools, cfg: &Config) -> Result<VideoSource> {
     let wgc = has_gfxcapture(tools);
     Ok(match cfg.target {
@@ -592,7 +746,14 @@ pub struct AudioSpec {
 }
 
 /// The full FFmpeg command line for capturing. Kept separate so it can be tested/inspected.
-pub fn build_capture_args(cfg: &Config, encoder: &str, audio: &[AudioSpec], source: &VideoSource) -> Vec<String> {
+/// `resize`: have the screen capture deliver frames at this size (see `gpu_resize`).
+pub fn build_capture_args(
+    cfg: &Config,
+    encoder: &str,
+    audio: &[AudioSpec],
+    source: &VideoSource,
+    resize: Option<(u32, u32)>,
+) -> Vec<String> {
     let mut a: Vec<String> = Vec::new();
     let mut push = |xs: &[&str]| a.extend(xs.iter().map(|s| s.to_string()));
     push(&["-hide_banner", "-loglevel", "error", "-y"]);
@@ -601,7 +762,10 @@ pub fn build_capture_args(cfg: &Config, encoder: &str, audio: &[AudioSpec], sour
     let mouse = if cfg.draw_mouse { "1" } else { "0" };
     let gpu_frames = !matches!(source, VideoSource::Gdi { .. });
     // NVENC/AMF take the capture's GPU frames directly (no copy back to RAM).
-    let zero_copy = gpu_frames && cfg.output_height == 0 && (encoder.ends_with("_nvenc") || encoder.ends_with("_amf"));
+    let direct = encoder.ends_with("_nvenc") || encoder.ends_with("_amf");
+    let resize = resize.filter(|_| matches!(source, VideoSource::Wgc { .. }));
+    // already the right size: NVENC/AMF take the capture's GPU frames directly (no copy to RAM)
+    let zero_copy = gpu_frames && (cfg.output_height == 0 || resize.is_some()) && direct;
 
     match source {
         VideoSource::Wgc { monitor, hwnd } => {
@@ -614,7 +778,10 @@ pub fn build_capture_args(cfg: &Config, encoder: &str, audio: &[AudioSpec], sour
             // every output slot then gets a fresh frame (at exactly 1x, the game's frame times
             // don't line up with the slots and ~1 in 6 slots repeats a frame).
             let cap_rate = cfg.fps.max(1) * 2;
-            let src = format!("gfxcapture={target}:max_framerate={cap_rate}:capture_cursor={mouse}");
+            let mut src = format!("gfxcapture={target}:max_framerate={cap_rate}:capture_cursor={mouse}");
+            if let Some((w, h)) = resize {
+                src += &format!(":width={w}:height={h}:resize_mode=scale_aspect");
+            }
             push(&["-f", "lavfi", "-i", &src]);
         }
         VideoSource::Dda { monitor } => {
@@ -640,6 +807,7 @@ pub fn build_capture_args(cfg: &Config, encoder: &str, audio: &[AudioSpec], sour
     let steady = if matches!(source, VideoSource::Wgc { .. }) { format!("fps={fps},") } else { String::new() };
     graph.push(match (gpu_frames, zero_copy) {
         (true, true) => format!("[0:v]{steady}null[v]"),
+        (true, false) if resize.is_some() => format!("[0:v]{steady}hwdownload,format=bgra,format=yuv420p[v]"),
         (true, false) => format!("[0:v]{steady}hwdownload,format=bgra,{scale},format=yuv420p[v]"),
         (false, _) => format!("[0:v]{scale},format=yuv420p[v]"),
     });
@@ -711,14 +879,16 @@ mod tests {
             AudioSpec { url: "tcp://127.0.0.1:50211?listen=1".into(), kind: Kind::System },
             AudioSpec { url: "tcp://127.0.0.1:50211?listen=1".into(), kind: Kind::Mic },
         ];
-        let args = build_capture_args(&c, "libx264", &a, &VideoSource::Gdi { title: "TESTWIN".into() });
+        let args = build_capture_args(&c, "libx264", &a, &VideoSource::Gdi { title: "TESTWIN".into() }, None);
         std::fs::write("/tmp/t/capture_args.json", serde_json::to_string(&args).unwrap()).unwrap();
         let mut c2 = Config::default();
         c2.fps = 60;
         for (enc, h) in [("h264_nvenc", 0), ("h264_nvenc", 1080), ("libx264", 0)] {
             c2.output_height = h;
-            let a2 = build_capture_args(&c2, enc, &a[..1], &VideoSource::Wgc { monitor: Some(0), hwnd: None });
-            println!("{}", a2.join(" "));
+            for gpu in [None, Some((1920, 1080))] {
+                let a2 = build_capture_args(&c2, enc, &a[..1], &VideoSource::Wgc { monitor: Some(0), hwnd: None }, gpu);
+                println!("{}", a2.join(" "));
+            }
         }
     }
 }
@@ -801,7 +971,11 @@ mod ram_tests {
             buf: Mutex::new(Buffer::default()),
             reader: Mutex::new(None),
             bytes_in: AtomicU64::new(0),
+            buf_bytes: AtomicU64::new(0),
+            buf_chunks: AtomicU32::new(0),
+            manual_on: AtomicBool::new(false),
             track_titles: vec!["Mixed".into(), "System".into(), "Microphone".into()],
+            gpu_scale: false,
             stopping: AtomicBool::new(false),
             exited: AtomicBool::new(false),
         });

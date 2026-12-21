@@ -1,6 +1,6 @@
 //! The Clips tab: a grid of big thumbnails with search, sort, merge and delete.
 
-use super::record::{clip_subtitle, clip_title};
+use super::record::clip_title;
 use super::*;
 use crate::theme::Kind;
 
@@ -20,6 +20,13 @@ struct TileActions {
 
 impl ClipApp {
     pub(super) fn ui_clips(&mut self, ui: &mut egui::Ui) {
+        let today = chrono::Local::now().date_naive();
+        if self.clips_labels_day != Some(today) {
+            self.clips_labels_day = Some(today);
+            for c in &mut self.clips {
+                c.labels();
+            }
+        }
         let n_rec = self.clips.iter().filter(|c| !c.edited).count();
         let n_ed = self.clips.len() - n_rec;
         let view = self.clips_edited_view;
@@ -128,13 +135,7 @@ impl ClipApp {
         let q = self.clip_search.trim().to_lowercase();
         let mut idx: Vec<usize> = (0..self.clips.len())
             .filter(|&i| self.clips[i].edited == view)
-            .filter(|&i| {
-                q.is_empty() || {
-                    let c = &self.clips[i];
-                    clip_title(&c.path).to_lowercase().contains(&q)
-                        || c.path.file_name().unwrap_or_default().to_string_lossy().to_lowercase().contains(&q)
-                }
-            })
+            .filter(|&i| q.is_empty() || self.clips[i].search.contains(&q))
             .collect();
         match self.clip_sort {
             SortBy::Newest => idx.sort_by(|&a, &b| self.clips[b].modified.cmp(&self.clips[a].modified)),
@@ -160,14 +161,15 @@ impl ClipApp {
                 let w = (avail - GAP * (cols as f32 - 1.0)) / cols as f32;
                 let any_selected = !sel.is_empty();
                 // group by day unless sorted by size
-                let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+                let mut groups: Vec<(&str, Vec<usize>)> = Vec::new();
                 for i in idx {
-                    let label = if self.clip_sort == SortBy::Largest { String::new() } else { day_label(self.clips[i].modified) };
+                    let label = if self.clip_sort == SortBy::Largest { "" } else { self.clips[i].day.as_str() };
                     match groups.last_mut() {
                         Some((l, v)) if *l == label => v.push(i),
                         _ => groups.push((label, vec![i])),
                     }
                 }
+                let row_h = w * 9.0 / 16.0 + 52.0; // a tile's height (see clip_tile)
                 ui.add_space(4.0);
                 for (label, items) in groups {
                     if !label.is_empty() {
@@ -175,6 +177,14 @@ impl ClipApp {
                         ui.add_space(2.0);
                     }
                     for row in items.chunks(cols) {
+                        // Rows scrolled out of view only take up their space: no layout, text
+                        // or thumbnail work for clips nobody can see.
+                        let row_rect = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), row_h));
+                        if !ui.is_rect_visible(row_rect) {
+                            ui.add_space(row_h + ui.spacing().item_spacing.y);
+                            ui.add_space(GAP - 8.0);
+                            continue;
+                        }
                         ui.horizontal_top(|ui| {
                             ui.spacing_mut().item_spacing.x = GAP;
                             for &i in row {
@@ -246,7 +256,7 @@ impl ClipApp {
     /// "Delete these clips?" dialog. Clips go to the Recycle Bin so a mistake can be undone.
     pub(super) fn ui_delete_confirm(&mut self, ui: &mut egui::Ui) {
         let Some(paths) = self.pending_delete.clone() else { return };
-        let total: u64 = paths.iter().filter_map(|p| std::fs::metadata(p).ok()).map(|m| m.len()).sum();
+        let total: u64 = self.clips.iter().filter(|c| paths.contains(&c.path)).map(|c| c.size).sum();
         let mut choice: Option<bool> = None;
         let modal = egui::Modal::new(egui::Id::unique("delete_confirm")).show(ui.ctx(), |ui| {
             ui.set_max_width(440.0);
@@ -314,7 +324,7 @@ impl ClipApp {
 }
 
 /// "Today", "Yesterday" or e.g. "Mon, Dec 12".
-fn day_label(t: SystemTime) -> String {
+pub(super) fn day_label(t: SystemTime) -> String {
     let d: chrono::DateTime<chrono::Local> = t.into();
     let today = chrono::Local::now().date_naive();
     let day = d.date_naive();
@@ -423,8 +433,12 @@ fn clip_tile(ui: &mut egui::Ui, thumbs: &crate::thumbs::Thumbs, c: &ClipEntry, w
         ui.painter().layout_job(job)
     };
     let size_g = ui.painter().layout_no_wrap(fmt_size(c.size), theme::regular(12.0), theme::MUTED);
-    let title = elide(clip_title(&c.path), theme::semibold(15.0), theme::TEXT, w);
-    let sub = elide(clip_subtitle(thumbs, &c.path), theme::regular(12.5), theme::MUTED, w - size_g.size().x - 12.0);
+    let title = elide(c.title.clone(), theme::semibold(15.0), theme::TEXT, w);
+    let sub = match super::record::clip_origin(thumbs.tags(&c.path), &c.path) {
+        Some(g) => format!("{g} · {}", c.when),
+        None => c.when.clone(),
+    };
+    let sub = elide(sub, theme::regular(12.5), theme::MUTED, w - size_g.size().x - 12.0);
     let th2 = title.size().y;
     ui.painter().galley(egui::pos2(img.left(), ty), title, theme::TEXT);
     ui.painter().galley(egui::pos2(img.left(), ty + th2 + 3.0), sub, theme::MUTED);
