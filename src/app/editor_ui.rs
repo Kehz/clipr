@@ -511,7 +511,7 @@ impl ClipApp {
                         let st = ed.export.lock().unwrap();
                         let label =
                             if ed.tl.used_files().len() > 1 { "Delete the original clips after" } else { "Delete the original after" };
-                        ui.add_enabled(!st.running, egui::Checkbox::new(&mut ed.delete_original, label))
+                        ui.add_enabled(!st.running, egui::Checkbox::new(&mut self.cfg.delete_original, label))
                             .on_hover_text("Moves it to the Recycle Bin once the export is saved.");
                         if st.running {
                             ui.add_space(4.0);
@@ -844,7 +844,7 @@ impl ClipApp {
                 fast_copy: ed.fast_copy,
                 game: ed.tl.sources[ed.tl.pieces[0].src].info.game.clone(),
                 source: ed.tl.sources[ed.tl.pieces[0].src].info.source.clone(),
-                delete_after: if ed.delete_original { ed.tl.used_files() } else { Vec::new() },
+                delete_after: if self.cfg.delete_original { ed.tl.used_files() } else { Vec::new() },
             };
             editor::start_export(&tools, &ed.tl, opts, ed.export.clone(), ctx.clone());
         }

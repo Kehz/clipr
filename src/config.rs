@@ -70,6 +70,8 @@ pub struct Config {
     pub game_popup: bool,
     /// Clips from before game folders existed have been moved into them.
     pub clips_sorted: bool,
+    /// The editor's "Delete the original after" checkbox, as it was last left.
+    pub delete_original: bool,
     /// Colours of the app.
     pub theme: crate::theme::Theme,
 
@@ -154,6 +156,7 @@ impl Default for Config {
             name_clips_after_game: true,
             game_popup: true,
             clips_sorted: false,
+            delete_original: false,
             theme: Default::default(),
             hotkey_save_replay: "Ctrl+Shift+F10".into(),
             hotkey_toggle_record: "Ctrl+Shift+F9".into(),

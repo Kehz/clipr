@@ -200,8 +200,6 @@ struct EditorUi {
     muted_from: Vec<Option<f32>>,
     separate_tracks: bool,
     fast_copy: bool,
-    /// Move the original to the Recycle Bin after the export. Off for every newly opened clip.
-    delete_original: bool,
     export: SharedExport,
 }
 
@@ -457,7 +455,6 @@ impl ClipApp {
                 muted_from: Vec::new(),
                 separate_tracks: false,
                 fast_copy: false,
-                delete_original: false,
                 export: Arc::new(Mutex::new(editor::ExportState::default())),
             },
             cfg,
@@ -1476,7 +1473,6 @@ impl ClipApp {
             self.ed.mark_in = None;
             self.ed.mark_out = None;
             self.ed.texture = None;
-            self.ed.delete_original = false;
         }
         for (f, info) in res {
             let r = info.map_err(anyhow::Error::msg).and_then(|i| self.ed.tl.add_probed(&f, i));
@@ -1758,6 +1754,7 @@ fn capture_settings(c: &Config) -> Config {
         name_clips_after_game: d.name_clips_after_game,
         game_popup: d.game_popup,
         clips_sorted: d.clips_sorted,
+        delete_original: d.delete_original,
         theme: d.theme,
         hotkey_save_replay: d.hotkey_save_replay,
         hotkey_toggle_record: d.hotkey_toggle_record,
