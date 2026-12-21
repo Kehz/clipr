@@ -45,10 +45,20 @@ pub fn write(line: &str, error: bool) {
 }
 
 /// Write crashes to the log too (the release build has no console to print them to).
+///
+/// A crash on the window's thread (e.g. the GPU driver resetting under the renderer) closes
+/// Clipr, so it is opened again, unless it crashed within a minute of starting (then it would
+/// just crash again).
 pub fn install_panic_hook() {
+    let started = std::time::Instant::now();
     let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        write(&format!("crash: {info}\n{}", std::backtrace::Backtrace::force_capture()), true);
+        // The release exe is stripped, so its backtrace is only "<unknown>" lines.
+        let bt = if cfg!(debug_assertions) { format!("\n{}", std::backtrace::Backtrace::force_capture()) } else { String::new() };
+        write(&format!("crash: {info}{bt}"), true);
+        if std::thread::current().name() == Some("main") && started.elapsed() > std::time::Duration::from_secs(60) {
+            crate::winutil::relaunch_after_crash();
+        }
         default(info);
     }));
 }

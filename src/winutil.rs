@@ -168,6 +168,47 @@ pub fn claim_single_instance() -> bool {
 #[cfg(not(windows))]
 pub fn on_second_instance(_f: impl Fn() + Send + 'static) {}
 
+// ------------------------------------------------------------ reopen after a crash
+
+/// Command-line flag for a copy started by `relaunch_after_crash`, followed by the crashed
+/// copy's process id.
+pub const AFTER_CRASH: &str = "--after-crash";
+
+/// Start a new Clipr that waits for this one to close, then opens normally.
+#[cfg(windows)]
+pub fn relaunch_after_crash() {
+    let Ok(exe) = std::env::current_exe() else { return };
+    let pid = std::process::id().to_string();
+    if std::process::Command::new(exe).args([AFTER_CRASH, &pid]).spawn().is_ok() {
+        crate::logfile::write("Reopening Clipr after the crash.", false);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn relaunch_after_crash() {}
+
+/// If started by `relaunch_after_crash`: wait (up to 10 s) for the crashed copy to close, so this
+/// one can take over as the only Clipr.
+pub fn wait_for_crashed_copy() {
+    let args: Vec<String> = std::env::args().collect();
+    let Some(pid) = args.iter().position(|a| a == AFTER_CRASH).and_then(|i| args.get(i + 1)?.parse::<u32>().ok()) else {
+        return;
+    };
+    crate::logfile::write("Clipr reopened after a crash.", false);
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+        let h = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if !h.is_null() {
+            WaitForSingleObject(h, 10_000);
+            CloseHandle(h);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = pid;
+}
+
 // ------------------------------------------------------------ start with Windows
 
 #[cfg(windows)]

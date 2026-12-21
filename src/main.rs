@@ -17,6 +17,8 @@ mod updater;
 mod winutil;
 
 fn main() -> eframe::Result {
+    // Reopened after a crash: let the crashed copy close first.
+    winutil::wait_for_crashed_copy();
     // Only one Clipr at a time: a second launch just brings the running one to the front.
     if !winutil::claim_single_instance() {
         return Ok(());

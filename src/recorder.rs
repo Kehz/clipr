@@ -262,9 +262,9 @@ impl Recorder {
                 }
                 let jumped = inner.audio.lock().unwrap().as_ref().is_some_and(|f| f.resync.swap(false, Ordering::Relaxed));
                 if jumped && !inner.stopping.load(Ordering::Relaxed) {
-                    let _ = inner
-                        .events
-                        .send(Event::Restart("Audio fell out of step with the video (was the PC asleep?): restarting the capture.".into()));
+                    let _ = inner.events.send(Event::Restart(
+                        "Audio fell out of step with the video (PC asleep, or FFmpeg stopped reading): restarting the capture.".into(),
+                    ));
                 }
                 if !warned && started.elapsed() > Duration::from_secs(8) && inner.bytes_in.load(Ordering::Relaxed) == 0 {
                     warned = true; // nothing after 8 s: almost always a capture/encoder problem
@@ -346,12 +346,20 @@ impl Recorder {
             if let Some(mut s) = inner.stdin.lock().unwrap().take() {
                 let _ = s.write_all(b"q\n"); // graceful: FFmpeg flushes the last frames
             }
+            // Give FFmpeg up to 6 s to finish, but only while it's still writing: a stuck one
+            // (e.g. the screen capture waiting on a still screen) never quits on its own, and
+            // waiting it out left a 6 s hole on every restart.
             let deadline = Instant::now() + Duration::from_secs(6);
+            let (mut seen, mut last_out) = (inner.bytes_in.load(Ordering::Relaxed), Instant::now());
             loop {
                 if let Ok(Some(_)) = inner.child.lock().unwrap().try_wait() {
                     break;
                 }
-                if Instant::now() > deadline {
+                let now = inner.bytes_in.load(Ordering::Relaxed);
+                if now != seen {
+                    (seen, last_out) = (now, Instant::now());
+                }
+                if Instant::now() > deadline || last_out.elapsed() > Duration::from_millis(1500) {
                     let _ = inner.child.lock().unwrap().kill();
                     break;
                 }
