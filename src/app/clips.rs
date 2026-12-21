@@ -417,12 +417,57 @@ impl ClipApp {
 
 /// The game a clip is from. Clips from before Kept stored it fall back to the name they were
 /// saved under. None for screen recordings, and while the tags are still being read.
-fn clip_game(tags: Option<crate::thumbs::Tags>, p: &Path) -> Option<String> {
+pub(super) fn clip_game(tags: Option<crate::thumbs::Tags>, p: &Path) -> Option<String> {
     let t = tags?;
     match t {
         crate::thumbs::Tags { game: Some(g), .. } => Some(g),
         crate::thumbs::Tags { source: Some(_), .. } => None,
         t => super::record::clip_origin(Some(t), p),
+    }
+}
+
+/// Where a clip lying loose in the clips folder or in `Edited` belongs: its game's folder there.
+/// None = it stays (no game, or not one of Kept's: the folder can hold other apps' videos too).
+fn sorted_path(dir: &Path, file: &Path, tags: crate::thumbs::Tags) -> Option<PathBuf> {
+    let base = file.parent()?;
+    let ours = super::record::parse_clip_name(file).when.is_some() || (base == dir.join(EDITED_DIR) && tags.source.is_some());
+    let game = clip_game(Some(tags), file).filter(|_| ours)?;
+    let folder = crate::config::game_folder(base, Some(&game));
+    (folder != base).then(|| folder.join(file.file_name().unwrap_or_default()))
+}
+
+/// Move the clips from before game folders existed into them (in the background, once). Clips
+/// that can't be moved now, e.g. open in another program, are tried again at the next start.
+pub(super) fn sort_into_folders(dir: &Path, detect: &crate::thumbs::Detect, events: &Sender<Event>) {
+    let Some(tools) = crate::thumbs::wait_for_tools(detect) else { return };
+    let edited = dir.join(EDITED_DIR);
+    let (mut moved, mut failed) = (0, 0);
+    for (old, _) in find_clips(dir) {
+        if !old.parent().is_some_and(|p| p == dir || p == edited) {
+            continue; // already in a folder
+        }
+        let Some(new) = crate::thumbs::read_tags(&tools, &old).and_then(|t| sorted_path(dir, &old, t)) else { continue };
+        if new.exists() {
+            let _ = events.send(Event::Info(format!("Left {} where it is: its game folder has one with that name.", old.display())));
+            continue;
+        }
+        let res = std::fs::create_dir_all(new.parent().unwrap_or(dir)).and_then(|()| std::fs::rename(&old, &new));
+        match res {
+            Ok(()) => {
+                moved += 1;
+                let _ = events.send(Event::ClipMoved(old, new));
+            }
+            Err(e) => {
+                failed += 1;
+                crate::logfile::write(&format!("Couldn't move {} to its game folder: {e}", old.display()), true);
+            }
+        }
+    }
+    if moved > 0 {
+        let _ = events.send(Event::Info(format!("Moved {moved} clip{} into game folders.", if moved == 1 { "" } else { "s" })));
+    }
+    if failed == 0 {
+        let _ = events.send(Event::ClipsSorted);
     }
 }
 
@@ -608,6 +653,53 @@ fn clip_tile(ui: &mut egui::Ui, thumbs: &crate::thumbs::Thumbs, c: &ClipEntry, w
 mod tests {
     use super::*;
     use crate::thumbs::Tags;
+    /// Real files with real tags: only Kept's own clips with a game move, and nothing is replaced.
+    #[test]
+    fn old_clips_move_into_game_folders() {
+        let Ok(tools) = Tools::locate("") else { return }; // no FFmpeg on this PC
+        let dir = std::env::temp_dir().join(format!("kept_sort_test_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Edited")).unwrap();
+        std::fs::create_dir_all(dir.join("Taken")).unwrap();
+        let clip = |name: &str, game: Option<&str>, source: Option<&str>| {
+            let ok = std::process::Command::new(&tools.ffmpeg)
+                .args(["-v", "error", "-f", "lavfi", "-i", "color=size=64x64:duration=0.1"])
+                .args(ffmpeg::clip_tag_args(game, source))
+                .arg(dir.join(name))
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "making {name}");
+        };
+        clip("Flick_2026-12-15_01-11-08.mp4", Some("Half-Life: Alyx"), Some("Monitor 1"));
+        clip("Deadlock_2026-12-15_01-11-08.mp4", None, None); // from before tags
+        clip("Replay_2026-12-15_01-11-08.mp4", None, Some("Monitor 1"));
+        clip("movie.mp4", Some("Action"), None); // not Kept's
+        clip("A_2026-12-15_01-11-08.mp4", Some("Taken"), None);
+        std::fs::write(dir.join("Taken/A_2026-12-15_01-11-08.mp4"), b"keep me").unwrap();
+        clip("Edited/montage.mp4", Some("Deadlock"), Some("Window"));
+
+        let detect: crate::thumbs::Detect = Arc::new(Mutex::new(Some(Ok((tools.clone(), Vec::new())))));
+        let (tx, rx) = unbounded();
+        sort_into_folders(&dir, &detect, &tx);
+        let there = |p: &str| dir.join(p).is_file();
+        let all = [
+            "Half-Life Alyx/Flick_2026-12-15_01-11-08.mp4",
+            "Deadlock/Deadlock_2026-12-15_01-11-08.mp4",
+            "Replay_2026-12-15_01-11-08.mp4",
+            "movie.mp4",
+            "A_2026-12-15_01-11-08.mp4",
+            "Edited/Deadlock/montage.mp4",
+        ]
+        .map(there);
+        let kept = std::fs::read(dir.join("Taken/A_2026-12-15_01-11-08.mp4")).unwrap();
+        let events: Vec<Event> = rx.try_iter().collect();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(all, [true; 6]);
+        assert_eq!(kept, b"keep me");
+        assert_eq!(events.iter().filter(|e| matches!(e, Event::ClipMoved(..))).count(), 3);
+        assert!(matches!(events.last(), Some(Event::ClipsSorted)));
+    }
+
     #[test]
     fn games_come_from_tags_even_after_a_rename() {
         let tags = |g: Option<&str>, s: Option<&str>| Some(Tags { game: g.map(Into::into), source: s.map(Into::into) });

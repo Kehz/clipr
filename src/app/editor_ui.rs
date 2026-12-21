@@ -804,11 +804,14 @@ impl ClipApp {
         let first = &ed.tl.sources[ed.tl.pieces[0].src].file;
         let stem = first.file_stem().unwrap_or_default().to_string_lossy().to_string();
         let stem = stem.split("_edit").next().unwrap_or(&stem).to_string();
-        let dir = self.cfg.output_dir.join(EDITED_DIR);
-        let _ = std::fs::create_dir_all(&dir);
+        // the same game the Clips tab lists it under
+        let info = &ed.tl.sources[ed.tl.pieces[0].src].info;
+        let game = clips::clip_game(Some(crate::thumbs::Tags { game: info.game.clone(), source: info.source.clone() }), first);
+        let dir = make_game_folder(&self.cfg.output_dir.join(EDITED_DIR), game.as_deref());
         let Some(out) =
             rfd::FileDialog::new().set_directory(&dir).set_file_name(format!("{stem}_edit.mp4")).add_filter("MP4", &["mp4"]).save_file()
         else {
+            let _ = std::fs::remove_dir(&dir); // cancelled: only goes away if it's empty
             return;
         };
         let det = self.detect.lock().unwrap().clone();

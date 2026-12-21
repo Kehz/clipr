@@ -10,7 +10,7 @@
 //!   file (it can be hours long, too big for RAM) and remuxed to .mp4 when you stop.
 
 use crate::audio::{self, AudioSource, Feeder, Kind};
-use crate::config::{AudioLayout, CaptureTarget, Config};
+use crate::config::{AudioLayout, CaptureTarget, Config, make_game_folder, subfolders};
 use crate::ffmpeg::{self, Tools};
 use anyhow::{Context, Result, anyhow};
 use crossbeam_channel::Sender;
@@ -37,6 +37,10 @@ pub enum Event {
     Info(String),
     ClipSaved(PathBuf),
     Error(String),
+    /// An older clip was moved into its game's folder: (from, to).
+    ClipMoved(PathBuf, PathBuf),
+    /// All older clips are in their game's folder now.
+    ClipsSorted,
     /// The capture process ended (normally or not).
     Stopped,
     /// The capture can't keep audio in step any more (e.g. after the PC slept): restart it.
@@ -139,6 +143,9 @@ impl Recorder {
         let _ = std::fs::remove_dir_all(cfg.temp_dir()); // leftovers from older versions
         std::fs::create_dir_all(&cfg.output_dir).context("creating output folder")?;
         recover_parts(&cfg.output_dir);
+        for dir in subfolders(&cfg.output_dir) {
+            recover_parts(&dir);
+        }
 
         // Open audio first: FFmpeg needs to know each stream's rate/channels.
         let mut audio = Vec::new();
@@ -344,7 +351,8 @@ impl Recorder {
         let r = (|| -> Result<()> {
             let inner = &self.inner;
             let prefix = name.as_deref().unwrap_or("Recording");
-            let path = inner.cfg.output_dir.join(format!("{prefix}_{}.mp4", chrono::Local::now().format("%Y-%m-%d_%H-%M-%S")));
+            let path = make_game_folder(&inner.cfg.output_dir, game.as_deref())
+                .join(format!("{prefix}_{}.mp4", chrono::Local::now().format("%Y-%m-%d_%H-%M-%S")));
             let part = part_path(&path);
             let mut child = inner
                 .tools
@@ -611,7 +619,7 @@ fn finish_manual(mut m: ManualRec) -> Result<PathBuf> {
 /// The game and what was captured go in the file's tags, so they survive renaming the clip.
 fn remux(inner: &Inner, parts: Vec<Chunk>, prefix: &str, game: Option<&str>) -> Result<PathBuf> {
     let name = format!("{prefix}_{}.mp4", chrono::Local::now().format("%Y-%m-%d_%H-%M-%S"));
-    let out = inner.cfg.output_dir.join(name);
+    let out = make_game_folder(&inner.cfg.output_dir, game).join(name);
     let mut child = inner
         .tools
         .ffmpeg()
@@ -1004,6 +1012,9 @@ mod ram_tests {
         let _ = inner.child.lock().unwrap().kill();
         let _ = reader.join();
         assert_eq!(saved.len(), 2, "both clips saved");
+        let dirs: std::collections::HashSet<_> = saved.iter().map(|p| p.parent().unwrap().to_path_buf()).collect();
+        let base = inner.cfg.output_dir.clone();
+        assert_eq!(dirs, [base.join("Test Game"), base].into(), "the replay is in its game's folder");
         println!("chunks held in RAM: {}", inner.buf.lock().unwrap().chunks.len());
         // live preview: newest keyframe chunk decodes to a picture
         let ts = rec.latest_chunk().expect("a complete chunk");

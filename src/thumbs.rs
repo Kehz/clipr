@@ -127,7 +127,7 @@ impl Thumbs {
 }
 
 /// Wait for FFmpeg to be found; None if it isn't installed.
-fn wait_for_tools(detect: &Detect) -> Option<Tools> {
+pub fn wait_for_tools(detect: &Detect) -> Option<Tools> {
     loop {
         if let Some(r) = detect.lock().unwrap().clone() {
             return r.ok().map(|(t, _)| t);
@@ -153,7 +153,8 @@ fn write_cached(txt: &Path, info: &ffmpeg::MediaInfo) {
     let _ = std::fs::write(txt, format!("{}\n{g}\n{s}", info.duration));
 }
 
-fn read_tags(tools: &Tools, path: &Path) -> Option<Tags> {
+/// The tags stored in a clip, from the cache if it's been read before. None if it can't be read.
+pub fn read_tags(tools: &Tools, path: &Path) -> Option<Tags> {
     let txt = cache_paths(path).map(|(_, txt)| txt);
     if let Some((_, tags)) = txt.as_deref().and_then(read_cached) {
         return Some(tags);

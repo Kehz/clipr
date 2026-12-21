@@ -1,5 +1,5 @@
 use crate::audio::{self, Kind};
-use crate::config::{AudioLayout, CaptureTarget, Config};
+use crate::config::{AudioLayout, CaptureTarget, Config, EDITED_DIR, make_game_folder, subfolders};
 use crate::editor::{self, ExportOpts, SharedExport, SizeMode, Timeline};
 use crate::ffmpeg::{self, Tools};
 use crate::recorder::{Event, Recorder};
@@ -107,13 +107,34 @@ impl ClipEntry {
     }
 }
 
-/// Subfolder of the clips folder that editor exports go to.
-const EDITED_DIR: &str = "Edited";
-
 fn is_edited(path: &Path, clips_dir: &Path) -> bool {
-    let in_edited_dir = path.parent().is_some_and(|d| d == clips_dir.join(EDITED_DIR));
     let stem = path.file_stem().unwrap_or_default().to_string_lossy().to_lowercase();
-    in_edited_dir || stem.contains("_edit")
+    path.starts_with(clips_dir.join(EDITED_DIR)) || stem.contains("_edit")
+}
+
+/// The videos in the clips folder: in the folder itself, in its game folders, and the same two
+/// levels in `Edited`. The clips folder can be one other apps save to as well (like Videos), so
+/// from a game folder only files named the way Kept names clips count.
+fn find_clips(dir: &Path) -> Vec<(PathBuf, std::fs::Metadata)> {
+    let edited = dir.join(EDITED_DIR);
+    let mut folders = vec![(dir.to_path_buf(), true), (edited.clone(), true)];
+    folders.extend(subfolders(dir).into_iter().filter(|d| *d != edited).map(|d| (d, false)));
+    folders.extend(subfolders(&edited).into_iter().map(|d| (d, true)));
+    let mut v = Vec::new();
+    for (folder, any_name) in folders {
+        let Ok(rd) = std::fs::read_dir(&folder) else { continue };
+        for e in rd.flatten() {
+            let p = e.path();
+            let ext = p.extension().and_then(|x| x.to_str()).unwrap_or("").to_lowercase();
+            if !matches!(ext.as_str(), "mp4" | "mkv" | "mov" | "webm") || !(any_name || record::parse_clip_name(&p).when.is_some()) {
+                continue;
+            }
+            if let Ok(m) = e.metadata() {
+                v.push((p, m));
+            }
+        }
+    }
+    v
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -464,6 +485,10 @@ impl ClipApp {
         };
         app.register_hotkeys();
         app.refresh_clips();
+        if !app.cfg.clips_sorted {
+            let (dir, detect, tx) = (app.cfg.output_dir.clone(), app.detect.clone(), app.events_tx.clone());
+            std::thread::spawn(move || clips::sort_into_folders(&dir, &detect, &tx));
+        }
         if app.cfg.start_replay_on_launch {
             app.pending_autostart();
         }
@@ -783,6 +808,7 @@ impl ClipApp {
     }
 
     fn handle_events(&mut self) {
+        let mut moved = false;
         while let Ok(e) = self.events_rx.try_recv() {
             match e {
                 Event::Info(s) if s == "__autostart" => self.start_replay(),
@@ -816,6 +842,15 @@ impl ClipApp {
                     self.last_saved = Some(p);
                     self.refresh_clips();
                 }
+                Event::ClipMoved(old, new) => {
+                    self.clip_moved(&old, &new);
+                    moved = true;
+                }
+                Event::ClipsSorted => {
+                    self.cfg.clips_sorted = true;
+                    self.saved_cfg.clips_sorted = true;
+                    self.saved_cfg.save();
+                }
                 Event::Stopped => {
                     if self.stopping.take().is_none() {
                         // The active recorder died on its own.
@@ -827,6 +862,9 @@ impl ClipApp {
                     }
                 }
             }
+        }
+        if moved {
+            self.refresh_clips();
         }
         while let Ok(cmd) = self.tray_rx.try_recv() {
             match cmd {
@@ -1277,34 +1315,38 @@ impl ClipApp {
         self.ed.audio = None;
         self.ed.video = None;
         std::fs::rename(old, &new).map_err(|e| format!("Couldn't rename: {e}. Is the clip open in another program?"))?;
-        self.thumbs.renamed(old, &new);
+        self.clip_moved(old, &new);
+        self.refresh_clips();
+        self.msg(format!("Renamed to {}", new.file_name().unwrap_or_default().to_string_lossy()), false);
+        Ok(new)
+    }
+
+    /// A clip's file has a new path: everything that points at it follows. `refresh_clips` after
+    /// this keeps it selected.
+    fn clip_moved(&mut self, old: &Path, new: &Path) {
+        self.thumbs.renamed(old, new);
         for s in self.ed.tl.sources.iter_mut().filter(|s| s.file == old) {
-            s.file = new.clone();
+            s.file = new.to_path_buf();
         }
         if let Some(t) = self.ed.thumb_tex.remove(old) {
-            self.ed.thumb_tex.insert(new.clone(), t);
+            self.ed.thumb_tex.insert(new.to_path_buf(), t);
         }
         {
             let mut m = self.ed.thumbs.lock().unwrap();
             if let Some(v) = m.remove(old) {
-                m.insert(new.clone(), v);
+                m.insert(new.to_path_buf(), v);
             }
         }
-        if self.last_saved.as_deref() == Some(old) {
-            self.last_saved = Some(new.clone());
+        let held = self
+            .last_saved
+            .iter_mut()
+            .chain(self.toast.iter_mut().map(|(p, _)| p))
+            .chain(self.renaming.iter_mut().map(|(p, _)| p))
+            .chain(self.pending_delete.iter_mut().flatten())
+            .chain(self.clips.iter_mut().map(|c| &mut c.path));
+        for p in held.filter(|p| *p == old) {
+            *p = new.to_path_buf();
         }
-        if let Some((p, _)) = &mut self.toast
-            && p == old
-        {
-            *p = new.clone();
-        }
-        let was_selected = self.clips.iter().any(|c| c.path == old && c.selected);
-        self.refresh_clips();
-        if was_selected && let Some(c) = self.clips.iter_mut().find(|c| c.path == new) {
-            c.selected = true;
-        }
-        self.msg(format!("Renamed to {}", new.file_name().unwrap_or_default().to_string_lossy()), false);
-        Ok(new)
     }
 
     /// The "Rename clip" dialog.
@@ -1366,22 +1408,14 @@ impl ClipApp {
 
     fn refresh_clips(&mut self) {
         let selected: Vec<PathBuf> = self.clips.iter().filter(|c| c.selected).map(|c| c.path.clone()).collect();
-        let mut v = Vec::new();
         let dir = self.cfg.output_dir.clone();
-        for folder in [dir.clone(), dir.join(EDITED_DIR)] {
-            let Ok(rd) = std::fs::read_dir(&folder) else { continue };
-            for e in rd.flatten() {
-                let p = e.path();
-                let ext = p.extension().and_then(|x| x.to_str()).unwrap_or("").to_lowercase();
-                if !matches!(ext.as_str(), "mp4" | "mkv" | "mov" | "webm") {
-                    continue;
-                }
-                if let Ok(m) = e.metadata() {
-                    let (sel, ed) = (selected.contains(&p), is_edited(&p, &dir));
-                    v.push(ClipEntry::new(p, m.len(), m.modified().unwrap_or(SystemTime::UNIX_EPOCH), sel, ed));
-                }
-            }
-        }
+        let mut v: Vec<ClipEntry> = find_clips(&dir)
+            .into_iter()
+            .map(|(p, m)| {
+                let (sel, ed) = (selected.contains(&p), is_edited(&p, &dir));
+                ClipEntry::new(p, m.len(), m.modified().unwrap_or(SystemTime::UNIX_EPOCH), sel, ed)
+            })
+            .collect();
         v.sort_by_key(|c| std::cmp::Reverse(c.modified));
         self.clips = v;
         self.clips_labels_day = Some(chrono::Local::now().date_naive());
@@ -1715,6 +1749,7 @@ fn capture_settings(c: &Config) -> Config {
         auto_monitor: d.auto_monitor,
         name_clips_after_game: d.name_clips_after_game,
         game_popup: d.game_popup,
+        clips_sorted: d.clips_sorted,
         theme: d.theme,
         hotkey_save_replay: d.hotkey_save_replay,
         hotkey_toggle_record: d.hotkey_toggle_record,
@@ -1726,6 +1761,32 @@ fn capture_settings(c: &Config) -> Config {
 #[cfg(test)]
 mod naming_tests {
     use super::*;
+
+    #[test]
+    fn finds_clips_in_game_folders() {
+        let dir = std::env::temp_dir().join(format!("kept_find_test_{}", std::process::id()));
+        let shown = [
+            ("Replay_2026-12-15_01-11-08.mp4", false),
+            ("old.mp4", false),
+            ("Deadlock/Deadlock_2026-12-15_01-11-08.mp4", false),
+            ("Edited/Old_2026-12-15_01-11-08_edit.mp4", true),
+            ("Edited/Deadlock/my montage.mp4", true),
+        ];
+        let hidden =
+            ["Captures/other app.mp4", "Deadlock/Deadlock_2026-12-15_01-11-09.mp4.part", "Deadlock/deep/A_2026-12-15_01-11-08.mp4"];
+        for f in shown.iter().map(|(f, _)| *f).chain(hidden) {
+            let p = dir.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, b"x").unwrap();
+        }
+        let mut got: Vec<(PathBuf, bool)> = find_clips(&dir).into_iter().map(|(p, _)| (p.clone(), is_edited(&p, &dir))).collect();
+        std::fs::remove_dir_all(&dir).unwrap();
+        got.sort();
+        let mut want: Vec<(PathBuf, bool)> = shown.iter().map(|(f, e)| (dir.join(f), *e)).collect();
+        want.sort();
+        assert_eq!(got, want);
+    }
+
     #[test]
     fn rename_keeps_date_and_edit() {
         let p = Path::new("/c/Deadlock_2026-12-15_01-11-08.mp4");
