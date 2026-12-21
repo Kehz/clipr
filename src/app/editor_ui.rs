@@ -509,6 +509,10 @@ impl ClipApp {
                         }
 
                         let st = ed.export.lock().unwrap();
+                        let label =
+                            if ed.tl.used_files().len() > 1 { "Delete the original clips after" } else { "Delete the original after" };
+                        ui.add_enabled(!st.running, egui::Checkbox::new(&mut ed.delete_original, label))
+                            .on_hover_text("Moves it to the Recycle Bin once the export is saved.");
                         if st.running {
                             ui.add_space(4.0);
                             theme::kv(ui, "Exporting", format!("{:.0}%", st.progress * 100.0));
@@ -814,6 +818,11 @@ impl ClipApp {
             let _ = std::fs::remove_dir(&dir); // cancelled: only goes away if it's empty
             return;
         };
+        // FFmpeg can't read and replace a file at the same time: the clip would be lost
+        let same = |f: &Path| f == out || matches!((f.canonicalize(), out.canonicalize()), (Ok(a), Ok(b)) if a == b);
+        if ed.tl.sources.iter().any(|s| same(&s.file)) {
+            return self.msg("That's the clip you're editing. Pick another name for the export.", true);
+        }
         let det = self.detect.lock().unwrap().clone();
         if let Some(Ok((tools, encs))) = det {
             // Exports default to H.264 so they play everywhere (Discord, phones).
@@ -835,6 +844,7 @@ impl ClipApp {
                 fast_copy: ed.fast_copy,
                 game: ed.tl.sources[ed.tl.pieces[0].src].info.game.clone(),
                 source: ed.tl.sources[ed.tl.pieces[0].src].info.source.clone(),
+                delete_after: if ed.delete_original { ed.tl.used_files() } else { Vec::new() },
             };
             editor::start_export(&tools, &ed.tl, opts, ed.export.clone(), ctx.clone());
         }

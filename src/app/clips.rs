@@ -384,21 +384,7 @@ impl ClipApp {
                 self.pending_delete = None;
                 match trash::delete_all(&paths) {
                     Ok(()) => {
-                        for p in &paths {
-                            self.thumbs.forget(p);
-                        }
-                        // Don't leave the editor pointing at files that are gone.
-                        if self.ed.tl.sources.iter().any(|s| paths.contains(&s.file)) {
-                            self.ed.tl = Timeline::default();
-                            self.ed.playing = false;
-                            self.ed.audio = None;
-                            self.ed.video = None;
-                            self.ed.mark_in = None;
-                            self.ed.mark_out = None;
-                        }
-                        if self.last_saved.as_ref().is_some_and(|p| paths.contains(p)) {
-                            self.last_saved = None;
-                        }
+                        self.forget_clips(&paths);
                         let n = paths.len();
                         self.msg(
                             format!("Moved {n} clip{} ({}) to the Recycle Bin.", if n == 1 { "" } else { "s" }, fmt_size(total)),
@@ -411,6 +397,76 @@ impl ClipApp {
             }
             Some(false) => self.pending_delete = None,
             None => {}
+        }
+    }
+
+    /// These clips are gone: nothing may point at them any more.
+    fn forget_clips(&mut self, paths: &[PathBuf]) {
+        for p in paths {
+            self.thumbs.forget(p);
+        }
+        // Don't leave the editor pointing at files that are gone.
+        if self.ed.tl.sources.iter().any(|s| paths.contains(&s.file)) {
+            self.ed.tl = Timeline::default();
+            self.ed.playing = false;
+            self.ed.audio = None;
+            self.ed.video = None;
+            self.ed.mark_in = None;
+            self.ed.mark_out = None;
+        }
+        if self.last_saved.as_ref().is_some_and(|p| paths.contains(p)) {
+            self.last_saved = None;
+        }
+    }
+
+    /// After an export with "Delete the original" on: move the originals to the Recycle Bin.
+    /// Tried a few times, as the preview can still have the file open for a moment.
+    pub(super) fn delete_originals(&mut self) {
+        let done = {
+            let mut st = self.ed.export.lock().unwrap();
+            let out = st.result.as_ref().and_then(|r| r.as_ref().ok()).cloned();
+            out.and_then(|out| st.originals.take().zip(Some(out)))
+        };
+        match done {
+            Some((Ok(paths), out)) => self.originals = Some((paths, out, Instant::now(), 0)),
+            Some((Err(why), _)) => self.msg(format!("Original kept: {why}."), true),
+            None => {}
+        }
+        let Some((paths, out, at, tries)) = self.originals.take() else { return };
+        if self.ed.tl.sources.iter().any(|s| paths.contains(&s.file)) {
+            self.ed.playing = false;
+            self.ed.audio = None;
+            self.ed.video = None;
+        }
+        if Instant::now() < at {
+            self.ctx.request_repaint_after(Duration::from_millis(100));
+            self.originals = Some((paths, out, at, tries));
+            return;
+        }
+        let left: Vec<PathBuf> = paths.iter().filter(|p| p.exists()).cloned().collect();
+        let res = if left.is_empty() { Ok(()) } else { trash::delete_all(&left) };
+        match res {
+            Ok(()) => {
+                let editing = self.tab == Tab::Editor && self.ed.tl.sources.iter().any(|s| paths.contains(&s.file));
+                self.forget_clips(&paths);
+                if editing {
+                    // nothing left to edit: show the export in the list instead
+                    self.clips_edited_view = true;
+                    self.tab = Tab::Clips;
+                }
+                self.toast = Some((out, Instant::now()));
+                let what = if paths.len() == 1 { "the original" } else { "the originals" };
+                self.msg(format!("Exported, and moved {what} to the Recycle Bin."), false);
+                self.refresh_clips();
+            }
+            Err(_) if tries < 5 => {
+                self.originals = Some((paths, out, Instant::now() + Duration::from_millis(400), tries + 1));
+                self.ctx.request_repaint_after(Duration::from_millis(400));
+            }
+            Err(e) => {
+                self.msg(format!("Exported, but couldn't delete the original: {e}. Is it open in another program?"), true);
+                self.refresh_clips();
+            }
         }
     }
 }

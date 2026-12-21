@@ -200,6 +200,8 @@ struct EditorUi {
     muted_from: Vec<Option<f32>>,
     separate_tracks: bool,
     fast_copy: bool,
+    /// Move the original to the Recycle Bin after the export. Off for every newly opened clip.
+    delete_original: bool,
     export: SharedExport,
 }
 
@@ -234,6 +236,8 @@ pub struct ClipApp {
     clips_labels_day: Option<chrono::NaiveDate>,
     /// Clips waiting for the user to confirm deletion.
     pending_delete: Option<Vec<PathBuf>>,
+    /// Exported originals to move to the Recycle Bin: the clips, the export, when to try, tries so far.
+    originals: Option<(Vec<PathBuf>, PathBuf, Instant, u32)>,
     /// Which sub-tab of Clips is showing: false = Recordings, true = Edited.
     clips_edited_view: bool,
     /// When the current manual recording started (for the REC timer).
@@ -416,6 +420,7 @@ impl ClipApp {
             clips: Vec::new(),
             clips_labels_day: None,
             pending_delete: None,
+            originals: None,
             clips_edited_view: false,
             rec_started: None,
             errors_dismissed: 0,
@@ -452,6 +457,7 @@ impl ClipApp {
                 muted_from: Vec::new(),
                 separate_tracks: false,
                 fast_copy: false,
+                delete_original: false,
                 export: Arc::new(Mutex::new(editor::ExportState::default())),
             },
             cfg,
@@ -1470,6 +1476,7 @@ impl ClipApp {
             self.ed.mark_in = None;
             self.ed.mark_out = None;
             self.ed.texture = None;
+            self.ed.delete_original = false;
         }
         for (f, info) in res {
             let r = info.map_err(anyhow::Error::msg).and_then(|i| self.ed.tl.add_probed(&f, i));
@@ -1629,6 +1636,7 @@ impl eframe::App for ClipApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_events();
         self.retry_audio_start();
+        self.delete_originals();
         if self.cfg.auto_monitor && self.replay_running() {
             self.follow_game_monitor();
             ctx.request_repaint_after(Duration::from_secs(2)); // keep checking, even in the tray

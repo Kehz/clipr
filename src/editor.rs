@@ -165,6 +165,18 @@ impl Timeline {
             .collect()
     }
 
+    /// The files the timeline uses, each once. Not the ones whose pieces were all removed.
+    pub fn used_files(&self) -> Vec<PathBuf> {
+        let mut v: Vec<PathBuf> = Vec::new();
+        for p in &self.pieces {
+            let f = &self.sources[p.src].file;
+            if !v.contains(f) {
+                v.push(f.clone());
+            }
+        }
+        v
+    }
+
     /// Default volumes: everything at 100%, except a Kept "Mixed" track when the separate
     /// tracks exist too (otherwise you'd hear everything twice).
     pub fn default_volumes(&self) -> Vec<f32> {
@@ -199,6 +211,8 @@ pub struct ExportOpts {
     pub game: Option<String>,
     /// What was captured ("Monitor 1"), kept in the exported file's "description" tag.
     pub source: Option<String>,
+    /// Clips to delete once the export is saved and checked.
+    pub delete_after: Vec<PathBuf>,
 }
 
 #[derive(Default)]
@@ -206,6 +220,9 @@ pub struct ExportState {
     pub running: bool,
     pub progress: f32,
     pub result: Option<Result<PathBuf, String>>,
+    /// Set with a good result when the originals should go: the clips that are safe to delete
+    /// now, or why they're kept.
+    pub originals: Option<Result<Vec<PathBuf>, String>>,
     child: Option<Child>,
 }
 
@@ -336,6 +353,20 @@ pub fn build_export_args(tl: &Timeline, o: &ExportOpts) -> Result<(Vec<String>, 
     Ok((a, None))
 }
 
+/// Whether the exported file can be opened and is as long as it should be, so it can replace the
+/// originals.
+fn check_export(tools: &Tools, out: &Path, expected: f64) -> Result<(), String> {
+    let info = ffmpeg::probe(tools, out).map_err(|e| format!("the export couldn't be checked: {e:#}"))?;
+    if info.width == 0 {
+        return Err("the export has no picture".into());
+    }
+    // a little shorter is normal: cuts land on whole frames
+    if info.duration < expected * 0.95 - 0.5 || info.duration <= 0.0 {
+        return Err(format!("the export is {:.1} s instead of {expected:.1} s", info.duration));
+    }
+    Ok(())
+}
+
 /// Run the export in the background; progress and result land in `state`.
 pub fn start_export(tools: &Tools, tl: &Timeline, o: ExportOpts, state: SharedExport, ctx: eframe::egui::Context) {
     let total = tl.duration();
@@ -395,7 +426,13 @@ pub fn start_export(tools: &Tools, tl: &Timeline, o: ExportOpts, state: SharedEx
             let _ = std::fs::remove_file(p);
         }
         match status {
-            Some(Ok(s)) if s.success() => finish(Ok(o.out.clone())),
+            Some(Ok(s)) if s.success() => {
+                if !o.delete_after.is_empty() {
+                    let ok = check_export(&tools, &o.out, total).map(|()| o.delete_after.clone());
+                    state.lock().unwrap().originals = Some(ok);
+                }
+                finish(Ok(o.out.clone()))
+            }
             _ => {
                 let _ = std::fs::remove_file(&o.out);
                 let e = err_buf.lock().unwrap().trim().to_string();
@@ -408,6 +445,58 @@ pub fn start_export(tools: &Tools, tl: &Timeline, o: ExportOpts, state: SharedEx
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The originals are only given up after an export that's really there, and complete.
+    #[test]
+    fn originals_go_only_after_a_good_export() {
+        let Ok(tools) = Tools::locate("") else { return }; // no FFmpeg on this PC
+        let dir = std::env::temp_dir().join(format!("kept_export_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut tl = Timeline::default();
+        for name in ["a.mp4", "b.mp4", "unused.mp4"] {
+            let f = dir.join(name);
+            let made = tools.ffmpeg().args(["-f", "lavfi", "-i", "testsrc2=size=128x72:rate=30:duration=2"]).arg(&f).output().unwrap();
+            assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+            tl.add_source(&tools, &f).unwrap();
+        }
+        tl.delete_piece(2);
+        tl.remove_range(0.5, 1.0); // a.mp4 is now in two pieces
+        let used = vec![dir.join("a.mp4"), dir.join("b.mp4")];
+        assert_eq!(tl.used_files(), used);
+
+        let opts = ExportOpts {
+            out: dir.join("out.mp4"),
+            encoder: "libx264".into(),
+            size: SizeMode::Quality(28),
+            height: 0,
+            fps: 0,
+            volumes: Vec::new(),
+            separate_tracks: false,
+            audio_kbps: 128,
+            fast_copy: false,
+            game: None,
+            source: None,
+            delete_after: tl.used_files(),
+        };
+        let export = |o: ExportOpts| {
+            let st = SharedExport::default();
+            start_export(&tools, &tl, o, st.clone(), eframe::egui::Context::default());
+            while st.lock().unwrap().running {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let mut st = st.lock().unwrap();
+            (st.result.take().unwrap(), st.originals.take())
+        };
+        let good = export(opts.clone());
+        let unasked = export(ExportOpts { delete_after: Vec::new(), ..opts.clone() });
+        let failed = export(ExportOpts { out: dir.join("missing/out.mp4"), ..opts.clone() });
+        let short = check_export(&tools, &opts.out, 10.0);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(good, (Ok(opts.out.clone()), Some(Ok(used))));
+        assert_eq!(unasked, (Ok(opts.out), None));
+        assert!(failed.0.is_err() && failed.1.is_none());
+        assert!(short.is_err());
+    }
+
     #[test]
     #[ignore = "needs local test media in /tmp/t"]
     fn export_variants() {
@@ -440,6 +529,7 @@ mod tests {
             fast_copy: false,
             game: Some("Test Game".into()),
             source: Some("Monitor 1".into()),
+            delete_after: Vec::new(),
         };
         let cases = vec![
             base.clone(),

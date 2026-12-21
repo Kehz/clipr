@@ -60,7 +60,7 @@ You can change these keys, and how far back a clip goes, whenever you like.
   Settings.
 - Closing the window doesn't quit Kept. It keeps running next to the clock; right-click its icon there to quit.
 - Some games in exclusive fullscreen cover the pop-up. The clip is still saved, and you'll still hear the sound.
-- Deleted clips go to the Recycle Bin.
+- Deleted clips go to the Recycle Bin. Tick **Delete the original after** when you export to send the full clip there too.
 - Something wrong? [Report it here](https://github.com/Kehz/kept/issues). The log file under **Settings → Advanced**
   helps a lot.
 
