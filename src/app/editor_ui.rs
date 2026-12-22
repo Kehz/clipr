@@ -30,7 +30,8 @@ impl ClipApp {
         let total = self.ed.tl.duration();
         let mut want: Vec<&str> = Vec::new();
         let mut back = false;
-        let mut export_click = false;
+        // Some(true) = ask where to save
+        let mut export_click: Option<bool> = None;
         let mut rename_click = false;
         let mut copy_result: Option<PathBuf> = None;
 
@@ -526,9 +527,18 @@ impl ClipApp {
                             });
                         } else {
                             ui.add_space(2.0);
-                            if theme::wide_button(ui, icon::EXPORT, "Export").clicked() {
-                                export_click = true;
-                            }
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(ui.available_width(), 40.0),
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if theme::icon_button(ui, icon::FOLDER, "Export to another folder…", Kind::Grey, true).clicked() {
+                                        export_click = Some(true);
+                                    }
+                                    if theme::wide_button(ui, icon::EXPORT, "Export").clicked() {
+                                        export_click = Some(false);
+                                    }
+                                },
+                            );
                             match &st.result {
                                 Some(Ok(p)) => {
                                     let size = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
@@ -784,8 +794,8 @@ impl ClipApp {
             ed.video = None;
         }
 
-        if export_click {
-            self.start_export_dialog(ui.ctx());
+        if let Some(ask) = export_click {
+            self.export(ui.ctx(), ask);
         }
         if rename_click && let Some(s) = self.ed.tl.sources.first() {
             let f = s.file.clone();
@@ -799,25 +809,27 @@ impl ClipApp {
         }
     }
 
-    /// Ask where to save, then export with the chosen settings.
-    fn start_export_dialog(&mut self, ctx: &egui::Context) {
+    /// Export with the chosen settings, into the game's folder in `Edited`. `ask` = let the user
+    /// pick the place and name instead.
+    fn export(&mut self, ctx: &egui::Context, ask: bool) {
         let ed = &mut self.ed;
         if ed.tl.pieces.is_empty() {
             return;
         }
         let first = &ed.tl.sources[ed.tl.pieces[0].src].file;
-        let stem = first.file_stem().unwrap_or_default().to_string_lossy().to_string();
-        let stem = stem.split("_edit").next().unwrap_or(&stem).to_string();
         // the same game the Clips tab lists it under
         let info = &ed.tl.sources[ed.tl.pieces[0].src].info;
         let game = clips::clip_game(Some(crate::thumbs::Tags { game: info.game.clone(), source: info.source.clone() }), first);
         let dir = make_game_folder(&self.cfg.output_dir.join(EDITED_DIR), game.as_deref());
-        let Some(out) =
-            rfd::FileDialog::new().set_directory(&dir).set_file_name(format!("{stem}_edit.mp4")).add_filter("MP4", &["mp4"]).save_file()
-        else {
-            let _ = std::fs::remove_dir(&dir); // cancelled: only goes away if it's empty
-            return;
-        };
+        let mut out = free_export_path(&dir, first);
+        if ask {
+            let name = out.file_name().unwrap_or_default().to_string_lossy().to_string();
+            let Some(p) = rfd::FileDialog::new().set_directory(&dir).set_file_name(name).add_filter("MP4", &["mp4"]).save_file() else {
+                let _ = std::fs::remove_dir(&dir); // cancelled: only goes away if it's empty
+                return;
+            };
+            out = p;
+        }
         // FFmpeg can't read and replace a file at the same time: the clip would be lost
         let same = |f: &Path| f == out || matches!((f.canonicalize(), out.canonicalize()), (Ok(a), Ok(b)) if a == b);
         if ed.tl.sources.iter().any(|s| same(&s.file)) {
@@ -842,13 +854,36 @@ impl ClipApp {
                 separate_tracks: ed.separate_tracks,
                 audio_kbps: self.cfg.audio_bitrate_k.min(160),
                 fast_copy: ed.fast_copy,
-                game: ed.tl.sources[ed.tl.pieces[0].src].info.game.clone(),
+                game,
                 source: ed.tl.sources[ed.tl.pieces[0].src].info.source.clone(),
                 delete_after: if self.cfg.delete_original { ed.tl.used_files() } else { Vec::new() },
             };
             editor::start_export(&tools, &ed.tl, opts, ed.export.clone(), ctx.clone());
         }
     }
+}
+
+/// The name for an export of `clip` in `dir`: "Deadlock_<date>_<time>_edit.mp4", or "Deadlock
+/// (2)_…" and so on when that's taken, so an export never replaces an earlier one. The number goes
+/// with the name because the end has to stay readable as the clip's date and time.
+fn free_export_path(dir: &Path, clip: &Path) -> PathBuf {
+    let stem = clip.file_stem().unwrap_or_default().to_string_lossy().to_string();
+    let stem = stem.split("_edit").next().unwrap_or(&stem);
+    let name = super::record::parse_clip_name(Path::new(&format!("{stem}.mp4"))).name;
+    let stamp = &stem[name.len()..];
+    // an export of "Deadlock (2)" is the next number, not "Deadlock (2) (2)"
+    let base = name
+        .strip_suffix(')')
+        .and_then(|n| n.rsplit_once(" ("))
+        .filter(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(name.as_str(), |(b, _)| b);
+    let mut out = dir.join(format!("{name}{stamp}_edit.mp4"));
+    let mut n = 2;
+    while out.exists() {
+        out = dir.join(format!("{base} ({n}){stamp}_edit.mp4"));
+        n += 1;
+    }
+    out
 }
 
 fn piece_color(src: usize) -> Color32 {
@@ -1166,5 +1201,37 @@ fn timeline(ui: &mut egui::Ui, ed: &mut EditorUi, total: f64, want: &mut Vec<&st
         if hp.y >= rect.top() && (near(ed.mark_in) || near(ed.mark_out)) || matches!(ed.drag, Some(Drag::In | Drag::Out)) {
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exports_never_replace_each_other() {
+        let dir = std::env::temp_dir().join(format!("kept_names_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let next = |clip: &str| {
+            let p = free_export_path(&dir, Path::new(clip));
+            std::fs::write(&p, b"x").unwrap();
+            p.file_name().unwrap().to_string_lossy().to_string()
+        };
+        let clip = "/c/Deadlock_2026-12-15_01-11-08.mp4";
+        let names =
+            [next(clip), next(clip), next("/c/Deadlock (2)_2026-12-15_01-11-08_edit.mp4"), next("/v/my_clip.mov"), next("/v/my_clip.mov")];
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            names,
+            [
+                "Deadlock_2026-12-15_01-11-08_edit.mp4",
+                "Deadlock (2)_2026-12-15_01-11-08_edit.mp4",
+                "Deadlock (3)_2026-12-15_01-11-08_edit.mp4",
+                "my_clip_edit.mp4",
+                "my_clip (2)_edit.mp4",
+            ]
+        );
+        let p = super::super::record::parse_clip_name(Path::new(&names[1]));
+        assert!(p.name == "Deadlock (2)" && p.when.is_some() && p.edited);
     }
 }
