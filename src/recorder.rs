@@ -1014,7 +1014,7 @@ mod ram_tests {
         assert_eq!(saved.len(), 2, "both clips saved");
         let dirs: std::collections::HashSet<_> = saved.iter().map(|p| p.parent().unwrap().to_path_buf()).collect();
         let base = inner.cfg.output_dir.clone();
-        assert_eq!(dirs, [base.join("Test Game"), base].into(), "the replay is in its game's folder");
+        assert_eq!(dirs, [base.join("Test Game"), base.join("Desktop")].into(), "each clip is in its folder");
         println!("chunks held in RAM: {}", inner.buf.lock().unwrap().chunks.len());
         // live preview: newest keyframe chunk decodes to a picture
         let ts = rec.latest_chunk().expect("a complete chunk");

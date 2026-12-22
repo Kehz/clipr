@@ -68,8 +68,8 @@ pub struct Config {
     pub name_clips_after_game: bool,
     /// Show a small pop-up over the game when a clip is saved, or couldn't be.
     pub game_popup: bool,
-    /// Clips from before game folders existed have been moved into them.
-    pub clips_sorted: bool,
+    /// Clips from before game folders existed (or `Desktop`) have been moved into them.
+    pub clips_in_folders: bool,
     /// The editor's "Delete the original after" checkbox, as it was last left.
     pub delete_original: bool,
     /// Colours of the app.
@@ -89,13 +89,15 @@ pub fn own_folder(base: &Path, name: &str, old_name: &str) -> PathBuf {
 
 /// Subfolder of the clips folder that editor exports go to.
 pub const EDITED_DIR: &str = "Edited";
+/// Folder for clips with no game, named like their filter on the Clips tab.
+pub const DESKTOP_DIR: &str = "Desktop";
 
 /// The folder for a game's clips inside `base` (the clips folder, or `Edited` in it). Clips with
-/// no game go in `base` itself.
+/// no game go in `Desktop`.
 pub fn game_folder(base: &Path, game: Option<&str>) -> PathBuf {
     let name = crate::winutil::file_safe_name(game.unwrap_or_default());
     if name.is_empty() {
-        return base.to_path_buf();
+        return base.join(DESKTOP_DIR);
     }
     // Windows refuses these as folder names, with or without an extension ("CON", "nul.x")
     let first = name.split('.').next().unwrap_or_default().trim_end().to_uppercase();
@@ -155,7 +157,7 @@ impl Default for Config {
             auto_monitor: false,
             name_clips_after_game: true,
             game_popup: true,
-            clips_sorted: false,
+            clips_in_folders: false,
             delete_original: false,
             theme: Default::default(),
             hotkey_save_replay: "Ctrl+Shift+F10".into(),
@@ -199,9 +201,9 @@ mod tests {
         let base = Path::new("/c");
         assert_eq!(game_folder(base, Some("Deadlock")), Path::new("/c/Deadlock"));
         assert_eq!(game_folder(base, Some("Half-Life: Alyx")), Path::new("/c/Half-Life Alyx"));
-        assert_eq!(game_folder(base, Some("..")), base);
-        assert_eq!(game_folder(base, None), base);
-        assert_eq!(game_folder(base, Some(" ?")), base);
+        assert_eq!(game_folder(base, Some("..")), Path::new("/c/Desktop"));
+        assert_eq!(game_folder(base, None), Path::new("/c/Desktop"));
+        assert_eq!(game_folder(base, Some(" ?")), Path::new("/c/Desktop"));
         // never the exports folder, or a name Windows refuses
         assert_eq!(game_folder(base, Some("edited")), Path::new("/c/Game edited"));
         assert_eq!(game_folder(base, Some("CON")), Path::new("/c/Game CON"));

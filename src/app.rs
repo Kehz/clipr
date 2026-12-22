@@ -488,7 +488,7 @@ impl ClipApp {
         };
         app.register_hotkeys();
         app.refresh_clips();
-        if !app.cfg.clips_sorted {
+        if !app.cfg.clips_in_folders {
             let (dir, detect, tx) = (app.cfg.output_dir.clone(), app.detect.clone(), app.events_tx.clone());
             std::thread::spawn(move || clips::sort_into_folders(&dir, &detect, &tx));
         }
@@ -850,8 +850,8 @@ impl ClipApp {
                     moved = true;
                 }
                 Event::ClipsSorted => {
-                    self.cfg.clips_sorted = true;
-                    self.saved_cfg.clips_sorted = true;
+                    self.cfg.clips_in_folders = true;
+                    self.saved_cfg.clips_in_folders = true;
                     self.saved_cfg.save();
                 }
                 Event::Stopped => {
@@ -1753,7 +1753,7 @@ fn capture_settings(c: &Config) -> Config {
         auto_monitor: d.auto_monitor,
         name_clips_after_game: d.name_clips_after_game,
         game_popup: d.game_popup,
-        clips_sorted: d.clips_sorted,
+        clips_in_folders: d.clips_in_folders,
         delete_original: d.delete_original,
         theme: d.theme,
         hotkey_save_replay: d.hotkey_save_replay,

@@ -56,8 +56,8 @@ You can change these keys, and how far back a clip goes, whenever you like.
 ## Good to know
 
 - Clips are saved in your **Videos** folder, inside **Kept** (or **Clipr**, if you used it before the new name). Each
-  game gets its own folder, and edited clips go in **Edited**, sorted the same way. You can pick another folder in
-  Settings.
+  game gets its own folder, clips without a game go in **Desktop**, and edited clips go in **Edited**, sorted the same
+  way. You can pick another folder in Settings.
 - Closing the window doesn't quit Kept. It keeps running next to the clock; right-click its icon there to quit.
 - Some games in exclusive fullscreen cover the pop-up. The clip is still saved, and you'll still hear the sound.
 - Deleted clips go to the Recycle Bin. Tick **Delete the original after** when you export to send the full clip there too.

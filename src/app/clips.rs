@@ -300,7 +300,7 @@ impl ClipApp {
             (GameFilter::Game(g.clone()), format!("{short} · {n}"))
         }));
         if other > 0 {
-            items.push((GameFilter::Other, format!("Other · {other}")));
+            items.push((GameFilter::Other, format!("{} · {other}", crate::config::DESKTOP_DIR)));
         }
         let mut pick = None;
         ui.horizontal(|ui| {
@@ -482,14 +482,13 @@ pub(super) fn clip_game(tags: Option<crate::thumbs::Tags>, p: &Path) -> Option<S
     }
 }
 
-/// Where a clip lying loose in the clips folder or in `Edited` belongs: its game's folder there.
-/// None = it stays (no game, or not one of Kept's: the folder can hold other apps' videos too).
+/// Where a clip lying loose in the clips folder or in `Edited` belongs: its game's folder
+/// there, or `Desktop`. None = it stays (not one of Kept's: the folder can hold other apps' videos too).
 fn sorted_path(dir: &Path, file: &Path, tags: crate::thumbs::Tags) -> Option<PathBuf> {
     let base = file.parent()?;
     let ours = super::record::parse_clip_name(file).when.is_some() || (base == dir.join(EDITED_DIR) && tags.source.is_some());
-    let game = clip_game(Some(tags), file).filter(|_| ours)?;
-    let folder = crate::config::game_folder(base, Some(&game));
-    (folder != base).then(|| folder.join(file.file_name().unwrap_or_default()))
+    let folder = crate::config::game_folder(base, clip_game(Some(tags), file).as_deref());
+    ours.then(|| folder.join(file.file_name().unwrap_or_default()))
 }
 
 /// Move the clips from before game folders existed into them (in the background, once). Clips
@@ -504,7 +503,11 @@ pub(super) fn sort_into_folders(dir: &Path, detect: &crate::thumbs::Detect, even
         }
         let Some(new) = crate::thumbs::read_tags(&tools, &old).and_then(|t| sorted_path(dir, &old, t)) else { continue };
         if new.exists() {
-            let _ = events.send(Event::Info(format!("Left {} where it is: its game folder has one with that name.", old.display())));
+            let _ = events.send(Event::Info(format!(
+                "Left {} where it is: there's already one with that name in {}.",
+                old.display(),
+                new.parent().unwrap_or(dir).display()
+            )));
             continue;
         }
         let res = std::fs::create_dir_all(new.parent().unwrap_or(dir)).and_then(|()| std::fs::rename(&old, &new));
@@ -515,12 +518,12 @@ pub(super) fn sort_into_folders(dir: &Path, detect: &crate::thumbs::Detect, even
             }
             Err(e) => {
                 failed += 1;
-                crate::logfile::write(&format!("Couldn't move {} to its game folder: {e}", old.display()), true);
+                crate::logfile::write(&format!("Couldn't move {} to its folder: {e}", old.display()), true);
             }
         }
     }
     if moved > 0 {
-        let _ = events.send(Event::Info(format!("Moved {moved} clip{} into game folders.", if moved == 1 { "" } else { "s" })));
+        let _ = events.send(Event::Info(format!("Moved {moved} clip{} into folders.", if moved == 1 { "" } else { "s" })));
     }
     if failed == 0 {
         let _ = events.send(Event::ClipsSorted);
@@ -709,7 +712,7 @@ fn clip_tile(ui: &mut egui::Ui, thumbs: &crate::thumbs::Thumbs, c: &ClipEntry, w
 mod tests {
     use super::*;
     use crate::thumbs::Tags;
-    /// Real files with real tags: only Kept's own clips with a game move, and nothing is replaced.
+    /// Real files with real tags: only Kept's own clips move, and nothing is replaced.
     #[test]
     fn old_clips_move_into_game_folders() {
         let Ok(tools) = Tools::locate("") else { return }; // no FFmpeg on this PC
@@ -741,7 +744,7 @@ mod tests {
         let all = [
             "Half-Life Alyx/Flick_2026-12-15_01-11-08.mp4",
             "Deadlock/Deadlock_2026-12-15_01-11-08.mp4",
-            "Replay_2026-12-15_01-11-08.mp4",
+            "Desktop/Replay_2026-12-15_01-11-08.mp4",
             "movie.mp4",
             "A_2026-12-15_01-11-08.mp4",
             "Edited/Deadlock/montage.mp4",
@@ -752,7 +755,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(all, [true; 6]);
         assert_eq!(kept, b"keep me");
-        assert_eq!(events.iter().filter(|e| matches!(e, Event::ClipMoved(..))).count(), 3);
+        assert_eq!(events.iter().filter(|e| matches!(e, Event::ClipMoved(..))).count(), 4);
         assert!(matches!(events.last(), Some(Event::ClipsSorted)));
     }
 
