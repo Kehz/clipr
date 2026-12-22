@@ -104,7 +104,7 @@ jobs:
           ==============
           1. Unzip this folder anywhere (e.g. Documents\Kept).
           2. Run kept.exe. FFmpeg is included next to it, nothing else to install.
-          3. Pick your capture/audio/hotkeys in Settings, then Start replay buffer.
+          3. Pick your capture/audio/hotkeys in Settings, then turn on replay.
           4. Optional: in Settings, turn on "Start Kept when I sign in to Windows" so it
              runs in the system tray all the time.
 
