@@ -1,4 +1,4 @@
-//! The Clips tab: a grid of big thumbnails with search, sort, merge and delete.
+//! The Clips tab: a grid of big thumbnails with search, sort, join and delete.
 
 use super::record::clip_title;
 use super::*;
@@ -6,6 +6,8 @@ use crate::theme::Kind;
 
 const TILE_MIN_W: f32 = 250.0;
 const GAP: f32 = 22.0;
+/// The toolbar, and the bar that takes its place while clips are selected.
+const BAR_H: f32 = 44.0;
 
 #[derive(Default)]
 struct TileActions {
@@ -36,99 +38,91 @@ impl ClipApp {
         let mut merge = false;
         let mut delete = false;
         let mut open_other = false;
-        ui.horizontal(|ui| {
-            let mut v = self.clips_edited_view;
-            if theme::segmented(ui, &mut v, &[(false, format!("Recordings · {n_rec}")), (true, format!("Edited · {n_ed}"))]) {
-                self.clips_edited_view = v;
+        let mut edit = false;
+        let mut copy = false;
+        if !sel.is_empty() {
+            let clear;
+            (clear, edit, copy, delete, merge) = self.selection_bar(ui, &sel);
+            if clear {
                 for c in &mut self.clips {
-                    c.selected = false; // selections belong to the sub-tab they were made in
+                    c.selected = false;
                 }
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 10.0;
-                let compact = ui.available_width() < 760.0;
-                ui.menu_button(RichText::new(icon::LIST).size(16.0), |ui| {
-                    if ui.button(format!("{}  Refresh", icon::REFRESH)).clicked() {
-                        self.refresh_clips();
-                        ui.close();
+        } else {
+            ui.horizontal(|ui| {
+                ui.set_min_height(BAR_H);
+                let mut v = self.clips_edited_view;
+                if theme::segmented(ui, &mut v, &[(false, format!("Recordings · {n_rec}")), (true, format!("Edited · {n_ed}"))]) {
+                    self.clips_edited_view = v;
+                    for c in &mut self.clips {
+                        c.selected = false; // selections belong to the sub-tab they were made in
                     }
-                    if ui.button(format!("{}  Open clips folder", icon::FOLDER)).clicked() {
-                        let _ = std::fs::create_dir_all(&self.cfg.output_dir);
-                        open_path(&self.cfg.output_dir);
-                        ui.close();
-                    }
-                    if ui.button(format!("{}  Open a video file…", icon::OPEN)).clicked() {
-                        open_other = true;
-                        ui.close();
-                    }
-                })
-                .response
-                .on_hover_text("More");
-                let del_label = if compact {
-                    String::new()
-                } else if sel.is_empty() {
-                    "Delete".to_string()
-                } else {
-                    format!("Delete {}", sel.len())
-                };
-                if theme::button(ui, Some(icon::TRASH), &del_label, Kind::Dark, !sel.is_empty())
-                    .on_hover_text("Move the selected clips to the Recycle Bin")
-                    .on_disabled_hover_text("Select clips first: click the circle on a clip, or Ctrl+click it.")
-                    .clicked()
-                {
-                    delete = true;
                 }
-                if theme::button(ui, Some(icon::MERGE), if compact { "" } else { "Merge" }, Kind::Dark, sel.len() >= 2)
-                    .on_hover_text("Open the selected clips one after another in the editor")
-                    .on_disabled_hover_text("Select two or more clips to merge them.")
-                    .clicked()
-                {
-                    merge = true;
-                }
-                let sort_label = match self.clip_sort {
-                    SortBy::Newest => "Newest",
-                    SortBy::Oldest => "Oldest",
-                    SortBy::Largest => "Largest",
-                };
-                if theme::button(ui, Some(icon::SORT), if compact { "" } else { sort_label }, Kind::Dark, true)
-                    .on_hover_text(format!("Sorted by: {sort_label}. Click to change."))
-                    .clicked()
-                {
-                    self.clip_sort = match self.clip_sort {
-                        SortBy::Newest => SortBy::Oldest,
-                        SortBy::Oldest => SortBy::Largest,
-                        SortBy::Largest => SortBy::Newest,
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let compact = ui.available_width() < 760.0;
+                    ui.menu_button(RichText::new(icon::LIST).size(16.0), |ui| {
+                        if ui.button(format!("{}  Refresh", icon::REFRESH)).clicked() {
+                            self.refresh_clips();
+                            ui.close();
+                        }
+                        if ui.button(format!("{}  Open clips folder", icon::FOLDER)).clicked() {
+                            let _ = std::fs::create_dir_all(&self.cfg.output_dir);
+                            open_path(&self.cfg.output_dir);
+                            ui.close();
+                        }
+                        if ui.button(format!("{}  Open a video file…", icon::OPEN)).clicked() {
+                            open_other = true;
+                            ui.close();
+                        }
+                    })
+                    .response
+                    .on_hover_text("More");
+                    let name = |s: SortBy| match s {
+                        SortBy::Newest => "Newest",
+                        SortBy::Oldest => "Oldest",
+                        SortBy::Largest => "Largest",
                     };
-                }
-                let sw = if compact { 150.0 } else { 210.0 };
-                ui.allocate_ui_with_layout(egui::vec2(sw, 36.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    egui::Frame::new()
-                        .fill(theme::surface())
-                        .stroke(egui::Stroke::new(1.0, theme::border2()))
-                        .corner_radius(10)
-                        .inner_margin(egui::Margin::symmetric(10, 3))
-                        .show(ui, |ui| {
-                            ui.set_width(sw - 22.0);
-                            ui.label(RichText::new(icon::SEARCH).color(theme::muted()));
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.clip_search)
-                                    .hint_text("Search clips")
-                                    .frame(egui::Frame::NONE)
-                                    .desired_width(sw - 70.0)
-                                    .align(egui::Align2::LEFT_CENTER)
-                                    .min_size(egui::vec2(0.0, 28.0)),
-                            );
-                            if !self.clip_search.is_empty()
-                                && ui
-                                    .add(egui::Label::new(RichText::new(icon::X).color(theme::muted())).sense(egui::Sense::click()))
-                                    .clicked()
-                            {
-                                self.clip_search.clear();
+                    ui.menu_button(format!("{}  {}", icon::SORT, name(self.clip_sort)), |ui| {
+                        for s in [SortBy::Newest, SortBy::Oldest, SortBy::Largest] {
+                            if ui.selectable_label(self.clip_sort == s, name(s)).clicked() {
+                                self.clip_sort = s;
+                                ui.close();
                             }
-                        });
+                        }
+                    })
+                    .response
+                    .on_hover_text("Sort by");
+                    let sw = if compact { 150.0 } else { 210.0 };
+                    ui.allocate_ui_with_layout(egui::vec2(sw, 36.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        egui::Frame::new()
+                            .fill(theme::surface())
+                            .stroke(egui::Stroke::new(1.0, theme::border2()))
+                            .corner_radius(10)
+                            .inner_margin(egui::Margin::symmetric(10, 3))
+                            .show(ui, |ui| {
+                                ui.set_width(sw - 22.0);
+                                ui.label(RichText::new(icon::SEARCH).color(theme::muted()));
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.clip_search)
+                                        .hint_text("Search clips")
+                                        .frame(egui::Frame::NONE)
+                                        .desired_width(sw - 70.0)
+                                        .align(egui::Align2::LEFT_CENTER)
+                                        .min_size(egui::vec2(0.0, 28.0)),
+                                );
+                                if !self.clip_search.is_empty()
+                                    && ui
+                                        .add(egui::Label::new(RichText::new(icon::X).color(theme::muted())).sense(egui::Sense::click()))
+                                        .clicked()
+                                {
+                                    self.clip_search.clear();
+                                }
+                            });
+                    });
                 });
             });
-        });
+        }
         ui.add_space(10.0);
 
         // ---- filter by game
@@ -176,8 +170,8 @@ impl ClipApp {
             })
             .collect();
         match self.clip_sort {
-            SortBy::Newest => idx.sort_by(|&a, &b| self.clips[b].modified.cmp(&self.clips[a].modified)),
-            SortBy::Oldest => idx.sort_by(|&a, &b| self.clips[a].modified.cmp(&self.clips[b].modified)),
+            SortBy::Newest => idx.sort_by(|&a, &b| self.clips[b].taken.cmp(&self.clips[a].taken)),
+            SortBy::Oldest => idx.sort_by(|&a, &b| self.clips[a].taken.cmp(&self.clips[b].taken)),
             SortBy::Largest => idx.sort_by(|&a, &b| self.clips[b].size.cmp(&self.clips[a].size)),
         }
 
@@ -269,17 +263,17 @@ impl ClipApp {
             self.open_in_editor(&[p], false);
         }
         // Ctrl+C copies the selected clips
-        if !sel.is_empty()
-            && self.renaming.is_none()
-            && !ui.ctx().egui_wants_keyboard_input()
-            && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy)))
-        {
+        let keys = !sel.is_empty() && self.renaming.is_none() && !ui.ctx().egui_wants_keyboard_input();
+        if copy || keys && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy))) {
             self.copy_clips(&sel);
         }
+        if edit {
+            self.open_in_editor(&sel, false);
+        }
         if merge {
-            // oldest first feels natural for merging
+            // oldest first feels natural for joining
             let mut m: Vec<&ClipEntry> = self.clips.iter().filter(|c| c.selected && c.edited == view).collect();
-            m.sort_by_key(|c| c.modified);
+            m.sort_by_key(|c| c.taken);
             let files: Vec<PathBuf> = m.into_iter().map(|c| c.path.clone()).collect();
             self.open_in_editor(&files, false);
         }
@@ -289,6 +283,41 @@ impl ClipApp {
         if open_other && let Some(files) = rfd::FileDialog::new().add_filter("Video", &["mp4", "mkv", "mov", "webm", "ts"]).pick_files() {
             self.open_in_editor(&files, false);
         }
+    }
+
+    /// What to do with the selected clips. Returns the clicks: clear, edit, copy, delete, join.
+    fn selection_bar(&self, ui: &mut egui::Ui, sel: &[PathBuf]) -> (bool, bool, bool, bool, bool) {
+        let size: u64 = self.clips.iter().filter(|c| sel.contains(&c.path)).map(|c| c.size).sum();
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), BAR_H), egui::Sense::hover());
+        ui.painter().rect_filled(rect, 12.0, theme::surface2());
+        let free = self.renaming.is_none() && self.pending_delete.is_none() && !egui::Popup::is_any_open(ui.ctx());
+        let mut clear = free && ui.input(|i| i.key_pressed(egui::Key::Escape));
+        let (mut edit, mut copy, mut delete, mut join) = (false, false, false, false);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(rect.shrink2(egui::vec2(4.0, 0.0))), |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // one clip opens on its own, several open joined
+                if sel.len() == 1 {
+                    edit = theme::button(ui, Some(icon::SCISSORS), "Edit", Kind::Accent, true).clicked();
+                } else {
+                    join = theme::button(ui, Some(icon::MERGE), "Join", Kind::Accent, true)
+                        .on_hover_text("Open them one after another in the editor")
+                        .clicked();
+                }
+                delete = theme::button(ui, Some(icon::TRASH), "Delete", Kind::Delete, true)
+                    .on_hover_text("Move them to the Recycle Bin")
+                    .clicked();
+                copy = theme::button(ui, Some(icon::COPY), "Copy", Kind::Grey, true)
+                    .on_hover_text("Copy, to paste in a folder or a chat (Ctrl+C)")
+                    .clicked();
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    clear |= theme::icon_button(ui, icon::X, "Clear the selection (Esc)", Kind::Grey, true).clicked();
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(format!("{} selected", sel.len())).font(theme::semibold(14.0)).color(theme::text()));
+                    ui.label(RichText::new(fmt_size(size)).color(theme::muted()));
+                });
+            });
+        });
+        (clear, edit, copy, delete, join)
     }
 
     /// One button per game, most clips first. Games that don't fit in the row go in a menu.
@@ -545,10 +574,8 @@ fn count_games<'a>(games: impl Iterator<Item = Option<&'a str>>) -> (Vec<(String
 }
 
 /// "Today", "Yesterday" or e.g. "Mon, Dec 12".
-pub(super) fn day_label(t: SystemTime) -> String {
-    let d: chrono::DateTime<chrono::Local> = t.into();
+pub(super) fn day_label(day: chrono::NaiveDate) -> String {
     let today = chrono::Local::now().date_naive();
-    let day = d.date_naive();
     if day == today {
         "Today".into()
     } else if Some(day) == today.pred_opt() {

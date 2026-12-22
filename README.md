@@ -11,7 +11,7 @@ background. There's no account, and your clips stay on your PC.
 
 1. Open the [latest release](https://github.com/Kehz/kept/releases/latest) and download the file ending in **`-setup.exe`**.
 2. Run it. Windows may say it doesn't recognize the app: click **More info**, then **Run anyway**.
-3. Open Kept and press **Start buffer**. You're ready to play.
+3. Open Kept and press **Turn on replay**. You're ready to play.
 
 Everything it needs is included. Kept tells you when a new version is out and can install it for you.
 
@@ -20,14 +20,14 @@ where they are.
 
 ## Save a clip
 
-While the replay buffer is on, Kept always remembers the last few seconds of your game. When something good happens,
+While replay is on, Kept always remembers the last few seconds of your game. When something good happens,
 press **Ctrl+Shift+F10**. A sound and a small pop-up tell you the clip was saved.
 
 | To do this | Press |
 |---|---|
 | Save the last moments | Ctrl+Shift+F10 |
 | Start or stop a full recording | Ctrl+Shift+F9 |
-| Turn the replay buffer on or off | Ctrl+Shift+F11 |
+| Turn replay on or off | Ctrl+Shift+F11 |
 
 You can change these keys, and how far back a clip goes, whenever you like.
 

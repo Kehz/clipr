@@ -29,68 +29,12 @@ impl ClipApp {
         }
         let total = self.ed.tl.duration();
         let mut want: Vec<&str> = Vec::new();
-        let mut back = false;
         // Some(true) = ask where to save
         let mut export_click: Option<bool> = None;
-        let mut rename_click = false;
+        let clicked = self.ed.header_click.take();
+        let (back, rename_click) = (clicked == Some("back"), clicked == Some("rename"));
+        want.extend(clicked.filter(|c| matches!(*c, "undo" | "redo")));
         let mut copy_result: Option<PathBuf> = None;
-
-        // ---------------- header: back, title, undo/redo
-        ui.horizontal(|ui| {
-            if theme::icon_button(ui, icon::BACK, "Back to clips (Esc)", Kind::Grey, true).clicked() {
-                back = true;
-            }
-            ui.add_space(4.0);
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 1.0;
-                let srcs = &self.ed.tl.sources;
-                let title = if srcs.len() == 1 { super::record::clip_title(&srcs[0].file) } else { format!("{} clips merged", srcs.len()) };
-                let names: Vec<String> =
-                    srcs.iter().map(|s| s.file.file_name().unwrap_or_default().to_string_lossy().to_string()).collect();
-                ui.horizontal(|ui| {
-                    let single = srcs.len() == 1;
-                    let r = ui.add(
-                        egui::Label::new(RichText::new(title).font(theme::display(17.0)).color(theme::text())).sense(egui::Sense::click()),
-                    );
-                    if single {
-                        if r.on_hover_text("Click to rename").on_hover_cursor(egui::CursorIcon::Text).clicked() {
-                            rename_click = true;
-                        }
-                        if ui
-                            .add(egui::Label::new(RichText::new(icon::PENCIL).size(15.0).color(theme::muted())).sense(egui::Sense::click()))
-                            .on_hover_text("Rename this clip")
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
-                        {
-                            rename_click = true;
-                        }
-                    } else {
-                        r.on_hover_text(names.join("\n"));
-                    }
-                });
-                let i = &srcs[0].info;
-                let from = if srcs.len() == 1 {
-                    // the tags read when the clip was opened: they don't change when it's renamed
-                    let tags = crate::thumbs::Tags { game: i.game.clone(), source: i.source.clone() };
-                    format!("{} · ", super::record::subtitle_with(Some(tags), &srcs[0].file))
-                } else {
-                    String::new()
-                };
-                ui.label(RichText::new(format!("{from}{}×{} · {:.0} fps", i.width, i.height, i.fps)).size(12.0).color(theme::muted()));
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if theme::icon_button(ui, icon::REDO, "Redo (Ctrl+Y)", Kind::Dark, self.ed.tl.can_redo()).clicked() {
-                    want.push("redo");
-                }
-                if theme::icon_button(ui, icon::UNDO, "Undo (Ctrl+Z)", Kind::Dark, self.ed.tl.can_undo()).clicked() {
-                    want.push("undo");
-                }
-            });
-        });
-        // hairline under the editor header
-        let y = ui.cursor().top() + 6.0;
-        ui.painter().hline(ui.max_rect().x_range(), y, egui::Stroke::new(1.0, theme::border()));
-        ui.add_space(18.0);
 
         // Esc clears the selection first; with nothing selected it goes back to the clips.
         let dialog_open = self.renaming.is_some() || self.pending_delete.is_some() || self.tray_notice;
@@ -238,6 +182,8 @@ impl ClipApp {
         let side_w = if avail < 1000.0 { 290.0 } else { SIDE_W };
         let main_w = avail - side_w - 24.0;
         let mut add_clicked = false;
+        let folder = ed.export_game().unwrap_or_else(|| crate::config::DESKTOP_DIR.to_string());
+        let export_to = format!("{EDITED_DIR} / {folder}");
         let mut piece_action: Option<(usize, i32)> = None;
         let mut export_cancel = false;
         let mut open_result: Option<(PathBuf, bool)> = None;
@@ -248,7 +194,7 @@ impl ClipApp {
                     ui.set_width(main_w);
                     // ---- preview
                     let max_h =
-                        (ui.ctx().content_rect().height() - if has_overview(ed, total) { 492.0 } else { 470.0 }).clamp(200.0, 560.0);
+                        (ui.ctx().content_rect().height() - if has_overview(ed, total) { 440.0 } else { 418.0 }).clamp(200.0, 560.0);
                     let h = (main_w * 9.0 / 16.0).min(max_h);
                     let (rect, _) = ui.allocate_exact_size(egui::vec2(main_w, h), egui::Sense::hover());
                     ui.painter().rect_filled(rect, 14.0, Color32::BLACK);
@@ -345,9 +291,7 @@ impl ClipApp {
                                             .color(theme::muted()),
                                     );
                                 }
-                                _ => {
-                                    ui.label(RichText::new("Drag to select").size(13.0).color(theme::muted()));
-                                }
+                                _ => {}
                             }
                         });
                     });
@@ -362,37 +306,45 @@ impl ClipApp {
                             ui.set_width(ui.available_width());
                             timeline(ui, ed, total, &mut want);
                             ui.add_space(8.0);
+                            let wide = ui.available_width() > 500.0;
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
-                                let has_sel = ed.mark_in.is_some() && ed.mark_out.is_some();
-                                if theme::button(ui, Some(icon::CHECK), "Keep selection", Kind::Grey, has_sel)
-                                    .on_hover_text("Keep only the selected part (double-click the selection)")
-                                    .clicked()
-                                {
-                                    want.push("keep");
-                                }
-                                if theme::button(ui, Some(icon::SCISSORS), "Cut selection", Kind::Grey, has_sel)
-                                    .on_hover_text("Remove the selected part (Delete)")
-                                    .clicked()
-                                {
-                                    want.push("cut");
-                                }
-                                if theme::button(ui, Some(icon::TRIM_START), "Trim start", Kind::Grey, true)
-                                    .on_hover_text("Remove everything before the playhead")
-                                    .clicked()
-                                {
-                                    want.push("trim_start");
-                                }
-                                if theme::button(ui, Some(icon::TRIM_END), "Trim end", Kind::Grey, true)
-                                    .on_hover_text("Remove everything after the playhead")
-                                    .clicked()
-                                {
-                                    want.push("trim_end");
+                                ui.set_min_height(36.0);
+                                match (ed.mark_in, ed.mark_out) {
+                                    (Some(a), Some(b)) => {
+                                        let keep = format!("Keep {:.1} s", (b - a).abs());
+                                        if theme::button(ui, Some(icon::CHECK), &keep, Kind::Accent, true)
+                                            .on_hover_text("Keep only the selected part (double-click the selection)")
+                                            .clicked()
+                                        {
+                                            want.push("keep");
+                                        }
+                                        if theme::button(ui, Some(icon::SCISSORS), "Cut it out", Kind::Grey, true)
+                                            .on_hover_text("Remove the selected part (Delete)")
+                                            .clicked()
+                                        {
+                                            want.push("cut");
+                                        }
+                                    }
+                                    (None, None) => {
+                                        ui.label(RichText::new("Drag to select").size(13.0).color(theme::muted()));
+                                    }
+                                    _ => {}
                                 }
                                 if (ed.mark_in.is_some() || ed.mark_out.is_some())
-                                    && theme::icon_button(ui, icon::X, "Clear the selection", Kind::Grey, true).clicked()
+                                    && theme::icon_button(ui, icon::X, "Clear the selection (Esc)", Kind::Grey, true).clicked()
                                 {
                                     want.push("clear");
+                                }
+                                if wide {
+                                    // on the right, where they stay put when a selection comes and goes
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        trim_button(ui, false, &mut want);
+                                        trim_button(ui, true, &mut want);
+                                    });
+                                } else {
+                                    trim_button(ui, true, &mut want);
+                                    trim_button(ui, false, &mut want);
                                 }
                             });
                         });
@@ -444,7 +396,7 @@ impl ClipApp {
                             }
                             P::Discord => {}
                             P::Custom => {
-                                ui.checkbox(&mut ed.fast_copy, "Fast (cuts are less exact)");
+                                theme::checkbox(ui, &mut ed.fast_copy, "Fast (cuts are less exact)");
                                 ui.add_enabled_ui(!ed.fast_copy, |ui| {
                                     ui.horizontal(|ui| {
                                         ui.label(RichText::new("Target size").color(theme::muted()));
@@ -505,14 +457,18 @@ impl ClipApp {
                             theme::kv(ui, "Size", size);
                         }
                         if tracks.len() > 1 {
-                            ui.add_enabled(!ed.fast_copy, egui::Checkbox::new(&mut ed.separate_tracks, "Keep separate audio tracks"))
-                                .on_hover_text("Track 1 is always the mix; the separate tracks follow it.");
+                            ui.add_enabled_ui(!ed.fast_copy, |ui| {
+                                theme::checkbox(ui, &mut ed.separate_tracks, "Keep separate audio tracks")
+                            })
+                            .inner
+                            .on_hover_text("Track 1 is always the mix; the separate tracks follow it.");
                         }
 
                         let st = ed.export.lock().unwrap();
                         let label =
                             if ed.tl.used_files().len() > 1 { "Delete the original clips after" } else { "Delete the original after" };
-                        ui.add_enabled(!st.running, egui::Checkbox::new(&mut self.cfg.delete_original, label))
+                        ui.add_enabled_ui(!st.running, |ui| theme::checkbox(ui, &mut self.cfg.delete_original, label))
+                            .inner
                             .on_hover_text("Moves it to the Recycle Bin once the export is saved.");
                         if st.running {
                             ui.add_space(4.0);
@@ -527,33 +483,36 @@ impl ClipApp {
                             });
                         } else {
                             ui.add_space(2.0);
-                            ui.allocate_ui_with_layout(
-                                egui::vec2(ui.available_width(), 40.0),
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if theme::icon_button(ui, icon::FOLDER, "Export to another folder…", Kind::Grey, true).clicked() {
+                            if theme::wide_button(ui, icon::EXPORT, "Export").clicked() {
+                                export_click = Some(false);
+                            }
+                            ui.horizontal(|ui| {
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    let link = RichText::new("Save as…").font(theme::semibold(13.0)).color(theme::accent());
+                                    if ui
+                                        .add(egui::Label::new(link).sense(egui::Sense::click()))
+                                        .on_hover_text("Export, but pick the folder and name")
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
                                         export_click = Some(true);
                                     }
-                                    if theme::wide_button(ui, icon::EXPORT, "Export").clicked() {
-                                        export_click = Some(false);
-                                    }
-                                },
-                            );
-                            match &st.result {
+                                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                        let to = RichText::new(format!("{}  {export_to}", icon::FOLDER)).size(13.0).color(theme::muted());
+                                        ui.add(egui::Label::new(to).truncate());
+                                    });
+                                });
+                            });
+                            // an earlier export of another clip says nothing about this one
+                            let result = st.result.as_ref().filter(|_| ed.export_of.as_ref() == ed.tl.sources.first().map(|s| &s.file));
+                            match result {
                                 Some(Ok(p)) => {
                                     let size = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
                                     ui.add_space(4.0);
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{}  Saved {} ({})",
-                                            icon::CHECK_CIRCLE,
-                                            p.file_name().unwrap_or_default().to_string_lossy(),
-                                            fmt_size(size)
-                                        ))
-                                        .size(13.0)
-                                        .color(theme::accent()),
-                                    );
+                                    let saved = format!("{}  Saved · {}", icon::CHECK_CIRCLE, fmt_size(size));
+                                    ui.label(RichText::new(saved).size(13.0).color(theme::accent())).on_hover_text(p.display().to_string());
                                     ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
                                         if theme::button(ui, Some(icon::PLAY), "Play", Kind::Grey, true).clicked() {
                                             open_result = Some((p.clone(), false));
                                         }
@@ -809,6 +768,60 @@ impl ClipApp {
         }
     }
 
+    /// The editor's part of the top bar: back, the clip's name, undo and redo.
+    pub(super) fn ui_editor_header(&mut self, ui: &mut egui::Ui) {
+        let mut click = None;
+        if theme::icon_button(ui, icon::REDO, "Redo (Ctrl+Y)", Kind::Dark, self.ed.tl.can_redo()).clicked() {
+            click = Some("redo");
+        }
+        if theme::icon_button(ui, icon::UNDO, "Undo (Ctrl+Z)", Kind::Dark, self.ed.tl.can_undo()).clicked() {
+            click = Some("undo");
+        }
+        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            if theme::icon_button(ui, icon::BACK, "Back to clips (Esc)", Kind::Grey, true).clicked() {
+                click = Some("back");
+            }
+            ui.add_space(4.0);
+            let srcs = &self.ed.tl.sources;
+            let label = |text: String| egui::Label::new(RichText::new(text).font(theme::display(20.0)).color(theme::text()));
+            if srcs.len() != 1 {
+                let names: Vec<String> =
+                    srcs.iter().map(|s| s.file.file_name().unwrap_or_default().to_string_lossy().to_string()).collect();
+                ui.add(label(format!("{} clips joined", srcs.len())).truncate()).on_hover_text(names.join("\n"));
+                return;
+            }
+            let (file, i) = (&srcs[0].file, &srcs[0].info);
+            // the tags read when the clip was opened: they don't change when it's renamed
+            let tags = crate::thumbs::Tags { game: i.game.clone(), source: i.source.clone() };
+            let when = super::record::subtitle_with(Some(tags), file);
+            // room for the pencil and, if the window is wide enough, the date
+            let when_w = ui.painter().layout_no_wrap(when.clone(), theme::regular(13.0), theme::muted()).size().x + 16.0;
+            let room = ui.available_width() - 28.0;
+            let show_when = room - when_w > 140.0;
+            let title_w = if show_when { room - when_w } else { room };
+            let title = super::record::clip_title(file);
+            let w = ui.painter().layout_no_wrap(title.clone(), theme::display(20.0), theme::text()).size().x;
+            let r = ui
+                .add_sized([w.ceil().min(title_w).max(1.0), 28.0], label(title).truncate().sense(egui::Sense::click()))
+                .on_hover_text(format!("Click to rename\n{}×{} · {:.0} fps", i.width, i.height, i.fps))
+                .on_hover_cursor(egui::CursorIcon::Text);
+            let pencil = ui
+                .add(egui::Label::new(RichText::new(icon::PENCIL).size(15.0).color(theme::muted())).sense(egui::Sense::click()))
+                .on_hover_text("Rename this clip")
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if r.clicked() || pencil.clicked() {
+                click = Some("rename");
+            }
+            if show_when {
+                ui.add_space(4.0);
+                ui.label(RichText::new(when).size(13.0).color(theme::muted()));
+            }
+        });
+        if click.is_some() {
+            self.ed.header_click = click;
+        }
+    }
+
     /// Export with the chosen settings, into the game's folder in `Edited`. `ask` = let the user
     /// pick the place and name instead.
     fn export(&mut self, ctx: &egui::Context, ask: bool) {
@@ -817,9 +830,7 @@ impl ClipApp {
             return;
         }
         let first = &ed.tl.sources[ed.tl.pieces[0].src].file;
-        // the same game the Clips tab lists it under
-        let info = &ed.tl.sources[ed.tl.pieces[0].src].info;
-        let game = clips::clip_game(Some(crate::thumbs::Tags { game: info.game.clone(), source: info.source.clone() }), first);
+        let game = ed.export_game();
         let dir = make_game_folder(&self.cfg.output_dir.join(EDITED_DIR), game.as_deref());
         let mut out = free_export_path(&dir, first);
         if ask {
@@ -858,8 +869,18 @@ impl ClipApp {
                 source: ed.tl.sources[ed.tl.pieces[0].src].info.source.clone(),
                 delete_after: if self.cfg.delete_original { ed.tl.used_files() } else { Vec::new() },
             };
+            ed.export_of = ed.tl.sources.first().map(|s| s.file.clone());
             editor::start_export(&tools, &ed.tl, opts, ed.export.clone(), ctx.clone());
         }
+    }
+}
+
+impl EditorUi {
+    /// The game whose folder an export goes in: the one the Clips tab lists the clip under.
+    fn export_game(&self) -> Option<String> {
+        let src = &self.tl.sources[self.tl.pieces.first()?.src];
+        let tags = crate::thumbs::Tags { game: src.info.game.clone(), source: src.info.source.clone() };
+        clips::clip_game(Some(tags), &src.file)
     }
 }
 
@@ -884,6 +905,18 @@ fn free_export_path(dir: &Path, clip: &Path) -> PathBuf {
         n += 1;
     }
     out
+}
+
+/// "Trim start" / "Trim end": remove everything before / after the playhead.
+fn trim_button(ui: &mut egui::Ui, start: bool, want: &mut Vec<&str>) {
+    let (glyph, label, tip, action) = if start {
+        (icon::TRIM_START, "Trim start", "Remove everything before the playhead", "trim_start")
+    } else {
+        (icon::TRIM_END, "Trim end", "Remove everything after the playhead", "trim_end")
+    };
+    if theme::button(ui, Some(glyph), label, Kind::Grey, true).on_hover_text(tip).clicked() {
+        want.push(action);
+    }
 }
 
 fn piece_color(src: usize) -> Color32 {

@@ -1,4 +1,4 @@
-//! The Record tab: live preview, the three big actions, capture details and recent clips.
+//! The Record tab: live preview, the big actions, capture details and recent clips.
 
 use super::*;
 use crate::theme::Kind;
@@ -80,7 +80,9 @@ impl ClipApp {
 
     fn record_main(&mut self, ui: &mut egui::Ui, w: f32) {
         // ---- preview
-        let h = (w * 9.0 / 16.0).clamp(220.0, 440.0);
+        // in a small window the buttons below stay in view
+        let max_h = (ui.ctx().content_rect().height() - 330.0).clamp(200.0, 440.0);
+        let h = (w * 9.0 / 16.0).min(max_h);
         let (rect, _) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::hover());
         ui.painter().rect_filled(rect, 16.0, theme::surface());
         let det = self.detect.lock().unwrap().clone();
@@ -106,7 +108,18 @@ impl ClipApp {
                 egui::Image::new((tex.id(), rect.size())).uv(uv).corner_radius(16.0).paint_at(ui, rect);
             }
             _ if self.rec.is_some() => theme::empty_state(ui, rect, icon::MONITOR, "Starting capture…"),
-            _ => theme::empty_state(ui, rect, icon::MONITOR, "Replay buffer is off"),
+            _ => {
+                let (c, p) = (rect.center(), ui.painter());
+                p.text(c - egui::vec2(0.0, 40.0), egui::Align2::CENTER_CENTER, icon::MONITOR, theme::regular(36.0), theme::muted());
+                p.text(c + egui::vec2(0.0, 4.0), egui::Align2::CENTER_CENTER, "Replay is off", theme::display(20.0), theme::text());
+                p.text(
+                    c + egui::vec2(0.0, 34.0),
+                    egui::Align2::CENTER_CENTER,
+                    "Turn it on, play, then save what just happened.",
+                    theme::regular(14.0),
+                    theme::muted(),
+                );
+            }
         }
         if self.rec.is_some() {
             let tl = rect.left_top() + egui::vec2(16.0, 16.0);
@@ -128,7 +141,7 @@ impl ClipApp {
                 if replay {
                     let have = rec.buffered_secs();
                     let want = self.cfg.replay_seconds;
-                    let text = if have + 1 >= want { format!("Last {want} seconds ready") } else { format!("{have} of {want} seconds") };
+                    let text = if have + 1 >= want { format!("Last {} ready", fmt_len(want)) } else { format!("{have} of {want} seconds") };
                     let text = ui.painter().layout_no_wrap(text, theme::display(21.0), theme::text());
                     let size = text.size() + egui::vec2(28.0, 18.0);
                     let r = egui::Align2::LEFT_BOTTOM.anchor_size(bl, size);
@@ -138,20 +151,22 @@ impl ClipApp {
             }
         }
 
-        // ---- the three actions
+        // ---- the actions: the big one is always the next step
         ui.add_space(16.0);
         let gap = 14.0;
-        let tw = (w - gap * 2.0) / 3.0;
+        let big = ((w - gap) * 0.64).floor();
         let mut act: Option<Action> = None;
         let ready = matches!(det, Some(Ok(_)));
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
-            let save = format!("Save last {} s", self.cfg.replay_seconds);
-            if theme::action_tile(ui, tw, (icon::DOWNLOAD, None), &save, &self.cfg.hotkey_save_replay, Kind::Accent, replay)
-                .on_disabled_hover_text("Start the replay buffer first.")
-                .clicked()
-            {
-                act = Some(Action::SaveReplay);
+            let (glyph, label, key, action) = if replay {
+                let label = format!("Save last {}", fmt_len(self.cfg.replay_seconds));
+                (icon::DOWNLOAD, label, &self.cfg.hotkey_save_replay, Action::SaveReplay)
+            } else {
+                (icon::PLAY, "Turn on replay".to_string(), &self.cfg.hotkey_toggle_replay, Action::ToggleReplay)
+            };
+            if theme::action_tile(ui, big, (glyph, None), &label, key, Kind::Accent, ready).clicked() {
+                act = Some(action);
             }
             // red while a recording runs; otherwise only the icon is
             let (ri, rl, rk, rc) = if manual {
@@ -159,27 +174,15 @@ impl ClipApp {
             } else {
                 (icon::RECORD, "Start recording", Kind::Dark, Some(theme::red()))
             };
-            if theme::action_tile(ui, tw, (ri, rc), rl, &self.cfg.hotkey_toggle_record, rk, ready).clicked() {
+            if theme::action_tile(ui, w - gap - big, (ri, rc), rl, &self.cfg.hotkey_toggle_record, rk, ready).clicked() {
                 act = Some(Action::ToggleRecord);
-            }
-            let (bi, bl) = if replay { (icon::STOP, "Stop buffer") } else { (icon::PLAY, "Start buffer") };
-            if theme::action_tile(ui, tw, (bi, None), bl, &self.cfg.hotkey_toggle_replay, Kind::Dark, ready).clicked() {
-                act = Some(Action::ToggleReplay);
             }
         });
         if let Some(a) = act {
             self.run_action(a);
         }
-
-        // ---- replay length
         ui.add_space(14.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Replay length").color(theme::muted()));
-            let r = ui.add(egui::Slider::new(&mut self.cfg.replay_seconds, 5..=600).suffix(" s"));
-            if self.replay_running() {
-                r.on_hover_text("Changing this restarts the replay buffer.");
-            }
-        });
+        self.length_picker(ui);
 
         // ---- problems
         if let Some(e) = self.hk_error.clone() {
@@ -211,6 +214,59 @@ impl ClipApp {
                 let mut text = m.clone();
                 ui.add(egui::TextEdit::multiline(&mut text).desired_width(f32::INFINITY).desired_rows(3).font(egui::TextStyle::Monospace));
             });
+        }
+    }
+
+    /// How far back a replay goes: quick picks, or any number of seconds.
+    fn length_picker(&mut self, ui: &mut egui::Ui) {
+        const PICKS: [u32; 5] = [15, 30, 60, 120, 300];
+        let frame = egui::Frame::new().fill(theme::surface()).corner_radius(14).inner_margin(egui::Margin {
+            left: 18,
+            right: 10,
+            top: 8,
+            bottom: 8,
+        });
+        let resp = frame.show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let row = egui::vec2(ui.available_width(), 38.0);
+            ui.spacing_mut().interact_size.y = row.y; // everything in the row is centred on it
+            ui.allocate_ui_with_layout(row, egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                let secs = self.cfg.replay_seconds;
+                let custom = self.custom_length || !PICKS.contains(&secs);
+                // the picks go on the right: as wide as they were in the last frame
+                let id = ui.scope_id().with("picks_w");
+                let picks_w = ui.data(|d| d.get_temp::<f32>(id)).unwrap_or(420.0);
+                let room = ui.available_width() - picks_w;
+                if room > 96.0 {
+                    let right = ui.max_rect().right();
+                    ui.label(RichText::new("Replay length").font(theme::semibold(14.0)).color(theme::text()));
+                    ui.add_space((right - picks_w - ui.cursor().left()).max(0.0));
+                }
+                let picks = ui.horizontal(|ui| {
+                    ui.spacing_mut().interact_size.y = 30.0;
+                    if custom {
+                        ui.add(egui::DragValue::new(&mut self.cfg.replay_seconds).range(5..=600).suffix(" s"));
+                    }
+                    // 0 = Custom
+                    let mut pick = if custom { 0 } else { secs };
+                    let mut options: Vec<(u32, String)> = PICKS.iter().map(|&s| (s, fmt_len(s))).collect();
+                    options.push((0, "Custom".into()));
+                    if theme::segmented_on_card(ui, &mut pick, &options) {
+                        self.custom_length = pick == 0;
+                        if pick != 0 {
+                            self.cfg.replay_seconds = pick;
+                        }
+                    }
+                });
+                let now = picks.response.rect.width();
+                if (now - picks_w).abs() > 0.5 {
+                    ui.data_mut(|d| d.insert_temp(id, now));
+                    ui.ctx().request_repaint();
+                }
+            });
+        });
+        if self.replay_running() {
+            resp.response.on_hover_text("Changing this restarts replay.");
         }
     }
 
@@ -347,7 +403,7 @@ impl ClipApp {
             if self.manual_running() {
                 ui.label(RichText::new("Changes apply after this recording.").size(12.0).color(theme::muted()));
             } else if self.replay_running() {
-                ui.label(RichText::new("Changes restart the replay buffer.").size(12.0).color(theme::muted()));
+                ui.label(RichText::new("Changes restart replay.").size(12.0).color(theme::muted()));
             }
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Saving to").color(theme::muted()));

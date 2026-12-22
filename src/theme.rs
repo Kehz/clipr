@@ -650,6 +650,8 @@ pub enum Kind {
     Red,
     /// Outlined dark.
     Dark,
+    /// Outlined dark with red text: delete.
+    Delete,
     /// Plain raised grey.
     Grey,
 }
@@ -662,12 +664,18 @@ fn kind_colors(kind: Kind, hovered: bool, enabled: bool) -> (Color32, Color32, C
         Kind::Dark => {
             (if hovered { surface2() } else { surface() }, text(), muted(), Stroke::new(1.0, if hovered { pressed() } else { border2() }))
         }
+        Kind::Delete => (
+            if hovered { surface2() } else { surface() },
+            red_text(),
+            muted(),
+            Stroke::new(1.0, if hovered { pressed() } else { border2() }),
+        ),
         Kind::Grey => (if hovered { raised_hover() } else { raised() }, text(), muted(), Stroke::NONE),
     };
     if enabled { (fill, text, sub, stroke) } else { (surface(), disabled(), disabled(), Stroke::new(1.0, border())) }
 }
 
-/// Big action tile: icon, label, hotkey underneath. `icon_color` = None uses the text colour.
+/// Big action tile: icon, then the label with the hotkey underneath. `icon_color` = None uses the text colour.
 pub fn action_tile(
     ui: &mut Ui,
     width: f32,
@@ -677,18 +685,18 @@ pub fn action_tile(
     kind: Kind,
     enabled: bool,
 ) -> Response {
-    let size = egui::vec2(width, 104.0);
+    let size = egui::vec2(width, 84.0);
     let (rect, resp) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
     let (fill, text, sub, stroke) = kind_colors(kind, enabled && resp.hovered(), enabled);
     let p = ui.painter();
     p.rect(rect, 14.0, fill, stroke, egui::StrokeKind::Inside);
-    let x = rect.left() + 18.0;
     let icon_color = icon_color.filter(|_| enabled).unwrap_or(text);
-    p.text(egui::pos2(x, rect.top() + 18.0), egui::Align2::LEFT_TOP, icon_glyph, regular(22.0), icon_color);
-    p.text(egui::pos2(x, rect.top() + 52.0), egui::Align2::LEFT_TOP, label, semibold(16.0), text);
+    p.text(rect.left_center() + egui::vec2(20.0, 0.0), egui::Align2::LEFT_CENTER, icon_glyph, regular(24.0), icon_color);
+    let x = rect.left() + 58.0;
+    p.text(egui::pos2(x, rect.center().y - 11.0), egui::Align2::LEFT_CENTER, label, semibold(16.0), text);
     p.text(
-        egui::pos2(x, rect.top() + 76.0),
-        egui::Align2::LEFT_TOP,
+        egui::pos2(x, rect.center().y + 12.0),
+        egui::Align2::LEFT_CENTER,
         if hotkey.is_empty() { "No hotkey" } else { hotkey },
         medium(12.0),
         sub,
@@ -763,6 +771,49 @@ pub fn switch(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
         p.rect_stroke(rect.expand(3.0), 16.0, Stroke::new(1.5, text()), egui::StrokeKind::Outside);
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Pill with a label and an on/off switch, for the top bar. The whole pill is the button.
+pub fn switch_pill(ui: &mut Ui, label: &str, on: bool, enabled: bool) -> Response {
+    let (fg, bg) = match (enabled, on) {
+        (false, _) => (disabled(), surface()),
+        (_, true) => (accent(), accent().gamma_multiply(0.14)),
+        (_, false) => (subtle(), surface()),
+    };
+    let galley = ui.painter().layout_no_wrap(label.to_string(), semibold(13.0), fg);
+    let size = egui::vec2(galley.size().x + 66.0, 36.0);
+    let (rect, resp) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Switch, enabled, on, label));
+    let line = if enabled && resp.hovered() { pressed() } else { border2() };
+    let p = ui.painter();
+    p.rect(rect, 18.0, bg, Stroke::new(1.0, line), egui::StrokeKind::Inside);
+    p.galley(egui::pos2(rect.left() + 14.0, rect.center().y - galley.size().y / 2.0), galley, fg);
+    let track = Rect::from_center_size(egui::pos2(rect.right() - 28.0, rect.center().y), egui::vec2(34.0, 20.0));
+    let t = ui.ctx().animate_bool_with_time(resp.id, on, 0.12);
+    p.rect_filled(track, 10.0, if on && enabled { accent() } else { pressed() });
+    let knob = egui::pos2(egui::lerp(track.left() + 10.0..=track.right() - 10.0, t), track.center().y);
+    p.circle_filled(knob, 7.0, if on { on_accent() } else { fg });
+    if resp.has_focus() {
+        p.rect_stroke(rect.expand(3.0), 21.0, Stroke::new(1.5, text()), egui::StrokeKind::Outside);
+    }
+    if enabled { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp }
+}
+
+/// Checkbox with an outline, so it's easy to see on a card while it's empty.
+pub fn checkbox(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
+    ui.scope(|ui| {
+        let (fill, line, tick) = if *on { (accent(), accent(), on_accent()) } else { (input(), muted(), muted()) };
+        ui.spacing_mut().icon_width = 18.0;
+        let w = &mut ui.visuals_mut().widgets;
+        for v in [&mut w.noninteractive, &mut w.inactive, &mut w.hovered, &mut w.active] {
+            v.bg_fill = fill;
+            v.bg_stroke = Stroke::new(1.5, line);
+            v.fg_stroke = Stroke::new(2.0, tick);
+            v.corner_radius = CornerRadius::same(5);
+        }
+        ui.checkbox(on, RichText::new(label).color(text())).on_hover_cursor(egui::CursorIcon::PointingHand)
+    })
+    .inner
 }
 
 /// One theme in the theme picker: a tiny Kept in its colours, its name and a short description.

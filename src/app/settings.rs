@@ -104,7 +104,7 @@ impl ClipApp {
                     let note = if self.manual_running() {
                         "Changes apply once the current recording finishes."
                     } else if self.replay_running() {
-                        "Changing these restarts the replay buffer."
+                        "Changing these restarts replay."
                     } else {
                         ""
                     };
@@ -334,7 +334,7 @@ impl ClipApp {
             ui.label(RichText::new(e).color(theme::red_text()));
             ui.add_space(10.0);
         }
-        toggle(ui, "Start the replay buffer when Kept opens", "", true, &mut self.cfg.start_replay_on_launch);
+        toggle(ui, "Turn on replay when Kept opens", "", true, &mut self.cfg.start_replay_on_launch);
         toggle(
             ui,
             "Keep running when I close the window",

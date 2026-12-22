@@ -104,7 +104,7 @@ mod imp {
         pub fn new(tx: Sender<TrayCmd>, ctx: egui::Context) -> Option<Self> {
             let open = MenuItem::new("Open Kept", true, None);
             let save = MenuItem::new("Save replay", false, None);
-            let replay = MenuItem::new("Start replay buffer", true, None);
+            let replay = MenuItem::new("Turn on replay", true, None);
             let record = MenuItem::new("Start recording", true, None);
             let quit = MenuItem::new("Quit Kept", true, None);
             let menu = Menu::new();
@@ -157,13 +157,13 @@ mod imp {
                 return;
             }
             self.last = Some(now);
-            self.save.set_text(format!("Save last {replay_secs} s"));
+            self.save.set_text(format!("Save last {}", crate::app::fmt_len(replay_secs)));
             self.save.set_enabled(replay_on);
-            self.replay.set_text(if replay_on { "Stop replay buffer" } else { "Start replay buffer" });
+            self.replay.set_text(if replay_on { "Turn off replay" } else { "Turn on replay" });
             self.record.set_text(if recording { "Stop recording" } else { "Start recording" });
             let tip = match (replay_on, recording) {
                 (_, true) => "Kept — recording".to_string(),
-                (true, false) => format!("Kept — replay buffer on ({replay_secs} s)"),
+                (true, false) => format!("Kept — replay on ({})", crate::app::fmt_len(replay_secs)),
                 _ => "Kept — idle".to_string(),
             };
             let _ = self.icon.set_tooltip(Some(tip));

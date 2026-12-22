@@ -39,11 +39,8 @@ enum Action {
     ToggleReplay,
 }
 
-const HOTKEY_NAMES: [(&str, Action); 3] = [
-    ("Save replay", Action::SaveReplay),
-    ("Start / stop recording", Action::ToggleRecord),
-    ("Turn replay buffer on / off", Action::ToggleReplay),
-];
+const HOTKEY_NAMES: [(&str, Action); 3] =
+    [("Save replay", Action::SaveReplay), ("Start / stop recording", Action::ToggleRecord), ("Turn replay on / off", Action::ToggleReplay)];
 
 enum UpdateState {
     Idle,
@@ -66,6 +63,8 @@ struct ClipEntry {
     path: PathBuf,
     size: u64,
     modified: SystemTime,
+    /// When it was recorded (from its name, else the file's date). Exports keep the original's.
+    taken: chrono::NaiveDateTime,
     selected: bool,
     /// Made with the editor (lives in the Edited folder, or named *_edit).
     edited: bool,
@@ -81,10 +80,12 @@ struct ClipEntry {
 
 impl ClipEntry {
     fn new(path: PathBuf, size: u64, modified: SystemTime, selected: bool, edited: bool) -> Self {
+        let taken = record::parse_clip_name(&path).when.unwrap_or_else(|| chrono::DateTime::<chrono::Local>::from(modified).naive_local());
         let mut c = Self {
             path,
             size,
             modified,
+            taken,
             selected,
             edited,
             title: String::new(),
@@ -103,7 +104,7 @@ impl ClipEntry {
         let file = self.path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
         self.search = format!("{}\n{file}", self.title.to_lowercase());
         self.when = record::clip_when(&self.path);
-        self.day = clips::day_label(self.modified);
+        self.day = clips::day_label(self.taken.date());
     }
 }
 
@@ -201,6 +202,10 @@ struct EditorUi {
     separate_tracks: bool,
     fast_copy: bool,
     export: SharedExport,
+    /// The clip the last export was made from: its result only shows while that clip is open.
+    export_of: Option<PathBuf>,
+    /// A click in the editor's part of the top bar: "back", "rename", "undo" or "redo".
+    header_click: Option<&'static str>,
 }
 
 pub struct ClipApp {
@@ -266,6 +271,8 @@ pub struct ClipApp {
     toast: Option<(PathBuf, Instant)>,
     clip_search: String,
     clip_sort: SortBy,
+    /// "Custom" is picked for the replay length, even if the number is one of the quick picks.
+    custom_length: bool,
     /// Which game's clips the Clips tab shows.
     clip_game: GameFilter,
     /// Seconds in the replay being saved, for the in-game pop-up.
@@ -456,6 +463,8 @@ impl ClipApp {
                 separate_tracks: false,
                 fast_copy: false,
                 export: Arc::new(Mutex::new(editor::ExportState::default())),
+                export_of: None,
+                header_click: None,
             },
             cfg,
             ctx,
@@ -472,6 +481,7 @@ impl ClipApp {
             toast: None,
             clip_search: String::new(),
             clip_sort: SortBy::Newest,
+            custom_length: false,
             clip_game: GameFilter::All,
             saving_secs: None,
             capture_monitor: None,
@@ -500,7 +510,7 @@ impl ClipApp {
 
     fn pending_autostart(&mut self) {
         // Encoders may still be detecting; poll for up to ~10 s from `logic`.
-        self.msg("Starting replay buffer…", false);
+        self.msg("Turning on replay…", false);
         let detect = self.detect.clone();
         let tx = self.events_tx.clone();
         std::thread::spawn(move || {
@@ -605,7 +615,7 @@ impl ClipApp {
             if tries >= 3 {
                 self.audio_retry = None;
                 self.msg(
-                    "Still couldn't open the audio device, so the replay buffer is off. Turn it back on once the device is ready, or pick another one in Settings.",
+                    "Still couldn't open the audio device, so replay is off. Turn it back on once the device is ready, or pick another one in Settings.",
                     true,
                 );
             } else {
@@ -682,12 +692,12 @@ impl ClipApp {
         if self.rec.is_some() {
             // Already capturing for a manual recording: just keep it running afterwards.
             self.auto_stop = false;
-            self.msg("Replay buffer on.", false);
+            self.msg("Replay is on.", false);
             return;
         }
         self.auto_stop = false;
         if self.start_recorder() {
-            self.msg(format!("Replay buffer on: last {} s kept.", self.cfg.replay_seconds), false);
+            self.msg(format!("Replay is on: the last {} are kept.", fmt_len(self.cfg.replay_seconds)), false);
         }
     }
 
@@ -700,8 +710,8 @@ impl ClipApp {
                 self.msg("Saving replay…", false);
             }
             _ => {
-                self.msg("Replay buffer is off; turn it on first.", true);
-                self.nothing_saved("The replay buffer is off");
+                self.msg("Replay is off. Turn it on first.", true);
+                self.nothing_saved("Replay is off");
             }
         }
     }
@@ -796,7 +806,7 @@ impl ClipApp {
             self.ctx.request_repaint_after(Duration::from_millis(250));
             return;
         }
-        self.msg("Settings changed: restarting the replay buffer to apply them.", false);
+        self.msg("Settings changed: restarting replay to apply them.", false);
         self.stop_capture();
         self.restart_after_stop = true;
     }
@@ -1088,47 +1098,58 @@ impl ClipApp {
         }
     }
 
-    /// Page title and the capture status on the right.
+    /// Page title (in the editor: the clip's name, back and undo), with the replay switch on the right.
     fn ui_top_bar(&mut self, ui: &mut egui::Ui) {
         let frame = egui::Frame::new().fill(theme::bg()).inner_margin(egui::Margin { left: 28, right: 28, top: 0, bottom: 0 });
         let resp = egui::Panel::top("top").frame(frame).exact_size(72.0).show(ui, |ui| {
-            ui.horizontal_centered(|ui| {
+            // the right side first, so a long clip name gets what's left
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                self.ui_replay_switch(ui);
+                if self.manual_running() {
+                    let secs = self.rec_started.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+                    theme::pill(
+                        ui,
+                        &format!("REC {}:{:02}", secs / 60, secs % 60),
+                        theme::red_text(),
+                        theme::red().gamma_multiply(0.18),
+                        true,
+                    );
+                    // redraw just in time for the timer's next second, not continuously
+                    let ms = self.rec_started.map(|t| t.elapsed().as_millis() as u64 % 1000).unwrap_or(0);
+                    ui.ctx().request_repaint_after(Duration::from_millis(1000 - ms + 5));
+                }
                 let title = match self.tab {
                     Tab::Record => "Record",
                     Tab::Clips => "Clips",
+                    Tab::Editor if self.opening.is_none() && !self.ed.tl.pieces.is_empty() => return self.ui_editor_header(ui),
                     Tab::Editor => "Edit clip",
                     Tab::Settings => "Settings",
                 };
-                ui.label(RichText::new(title).font(theme::display(22.0)).color(theme::text()));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if self.manual_running() {
-                        let secs = self.rec_started.map(|t| t.elapsed().as_secs()).unwrap_or(0);
-                        theme::pill(
-                            ui,
-                            &format!("REC {}:{:02}", secs / 60, secs % 60),
-                            theme::red_text(),
-                            theme::red().gamma_multiply(0.18),
-                            true,
-                        );
-                        // redraw just in time for the timer's next second, not continuously
-                        let ms = self.rec_started.map(|t| t.elapsed().as_millis() as u64 % 1000).unwrap_or(0);
-                        ui.ctx().request_repaint_after(Duration::from_millis(1000 - ms + 5));
-                    }
-                    if self.replay_running() {
-                        theme::pill(
-                            ui,
-                            &format!("Buffer on · {} s", self.cfg.replay_seconds),
-                            theme::accent(),
-                            theme::accent().gamma_multiply(0.14),
-                            true,
-                        );
-                    }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.label(RichText::new(title).font(theme::display(22.0)).color(theme::text()));
                 });
             });
         });
         // hairline under the header
         let r = resp.response.rect;
         ui.painter().hline(r.x_range(), r.bottom(), egui::Stroke::new(1.0, theme::border()));
+    }
+
+    /// Turns replay on and off from any page, and shows which it is.
+    fn ui_replay_switch(&mut self, ui: &mut egui::Ui) {
+        let on = self.replay_running();
+        let ready = matches!(*self.detect.lock().unwrap(), Some(Ok(_)));
+        let label = if on { format!("Replay on · {}", fmt_len(self.cfg.replay_seconds)) } else { "Replay off".to_string() };
+        let key = &self.cfg.hotkey_toggle_replay;
+        let tip = match (on, key.is_empty()) {
+            (true, true) => "Turn off replay".to_string(),
+            (false, true) => "Turn on replay".to_string(),
+            (true, false) => format!("Turn off replay ({key})"),
+            (false, false) => format!("Turn on replay ({key})"),
+        };
+        if theme::switch_pill(ui, &label, on, ready).on_hover_text(tip).clicked() {
+            self.run_action(Action::ToggleReplay);
+        }
     }
 
     /// One quiet line at the bottom with the latest message. Errors stay; the rest fades out of
@@ -1255,7 +1276,7 @@ impl ClipApp {
             ui.set_width(380.0);
             ui.heading("Keep running in the tray?");
             ui.add_space(6.0);
-            ui.label("Your hotkeys and replay buffer keep working while it's in the tray. Right-click the tray icon to quit.");
+            ui.label("Your hotkeys and replay keep working while it's in the tray. Right-click the tray icon to quit.");
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 if theme::button(ui, None, "Keep running in the tray", theme::Kind::Accent, true).clicked() {
@@ -1473,6 +1494,9 @@ impl ClipApp {
             self.ed.mark_in = None;
             self.ed.mark_out = None;
             self.ed.texture = None;
+            if !self.ed.export.lock().unwrap().running {
+                self.ed.export_of = None; // that export is done with
+            }
         }
         for (f, info) in res {
             let r = info.map_err(anyhow::Error::msg).and_then(|i| self.ed.tl.add_probed(&f, i));
@@ -1536,6 +1560,11 @@ fn fmt_time(t: f64) -> String {
 fn fmt_duration(t: f64) -> String {
     let t = t.round() as u64;
     if t >= 3600 { format!("{}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60) } else { format!("{}:{:02}", t / 60, t % 60) }
+}
+
+/// A replay length: "30 s", "2 min".
+pub fn fmt_len(secs: u32) -> String {
+    if secs >= 60 && secs.is_multiple_of(60) { format!("{} min", secs / 60) } else { format!("{secs} s") }
 }
 
 fn fmt_size(b: u64) -> String {
