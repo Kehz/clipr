@@ -6,6 +6,8 @@ use crate::theme::Kind;
 const SIDE_W: f32 = 300.0;
 /// Height of the timeline's thumbnails.
 const STRIP_H: u32 = 72;
+/// The biggest file Discord takes without Nitro.
+const DISCORD_MB: f64 = 20.0;
 /// The closest the timeline zooms in, in seconds across.
 const MIN_VIEW: f64 = 2.0;
 
@@ -368,7 +370,7 @@ impl ClipApp {
                         }
                         let mut p = match ed.preset {
                             Preset::Original => P::Original,
-                            Preset::Mb(m) if (m - 10.0).abs() < 0.01 => P::Discord,
+                            Preset::Mb(_) => P::Discord,
                             _ => P::Custom,
                         };
                         if theme::segmented_on_card(
@@ -378,7 +380,7 @@ impl ClipApp {
                         ) {
                             ed.preset = match p {
                                 P::Original => Preset::Original,
-                                P::Discord => Preset::Mb(10.0),
+                                P::Discord => Preset::Mb(DISCORD_MB),
                                 P::Custom => Preset::Custom,
                             };
                             if p != P::Custom {
