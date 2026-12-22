@@ -18,6 +18,7 @@ struct TileActions {
     delete: bool,
     copy: bool,
     rename: bool,
+    hovered: bool,
 }
 
 impl ClipApp {
@@ -220,7 +221,16 @@ impl ClipApp {
                         ui.horizontal_top(|ui| {
                             ui.spacing_mut().item_spacing.x = GAP;
                             for &i in row {
-                                let a = clip_tile(ui, &self.thumbs, &self.clips[i], w, any_selected, !label.is_empty());
+                                let playing = self.hover.as_ref().filter(|h| h.path() == self.clips[i].path);
+                                let a = clip_tile(
+                                    ui,
+                                    &self.thumbs,
+                                    playing.and_then(|h| h.texture()),
+                                    &self.clips[i],
+                                    w,
+                                    any_selected,
+                                    !label.is_empty(),
+                                );
                                 actions.push((i, a));
                             }
                         });
@@ -229,6 +239,23 @@ impl ClipApp {
                     ui.add_space(6.0);
                 }
             });
+        }
+
+        // ---- the quick look at the clip under the mouse
+        // not while another window, like a game, is in use
+        let focused = ui.input(|i| i.viewport().focused != Some(false));
+        let hovered = actions.iter().filter(|_| focused).find(|(_, a)| a.hovered).map(|(i, _)| self.clips[*i].path.clone());
+        match hovered {
+            Some(p) => {
+                if self.hover.as_ref().is_none_or(|h| h.path() != p) {
+                    self.hover = Some(crate::hover_preview::HoverPreview::new(&p));
+                }
+                let tools = self.detect.lock().unwrap().as_ref().and_then(|d| d.as_ref().ok().map(|(t, _)| t.clone()));
+                if let (Some(h), Some(tools), Some((tex, dur))) = (&mut self.hover, tools, self.thumbs.get(ui.ctx(), &p)) {
+                    h.tick(ui.ctx(), &tools, dur, tex.resolution());
+                }
+            }
+            None => self.hover = None,
         }
 
         let mut open: Option<PathBuf> = None;
@@ -586,7 +613,16 @@ pub(super) fn day_label(day: chrono::NaiveDate) -> String {
 }
 
 /// One clip in the grid. Click opens it in the editor (or toggles selection while selecting).
-fn clip_tile(ui: &mut egui::Ui, thumbs: &crate::thumbs::Thumbs, c: &ClipEntry, w: f32, selecting: bool, by_day: bool) -> TileActions {
+/// `preview`: the moving picture to show instead of the thumbnail.
+fn clip_tile(
+    ui: &mut egui::Ui,
+    thumbs: &crate::thumbs::Thumbs,
+    preview: Option<&egui::TextureHandle>,
+    c: &ClipEntry,
+    w: f32,
+    selecting: bool,
+    by_day: bool,
+) -> TileActions {
     let mut a = TileActions::default();
     let th = w * 9.0 / 16.0;
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, th + 52.0), egui::Sense::click());
@@ -598,7 +634,7 @@ fn clip_tile(ui: &mut egui::Ui, thumbs: &crate::thumbs::Thumbs, c: &ClipEntry, w
     // picture
     match &thumb {
         Some((tex, _)) => {
-            egui::Image::new((tex.id(), img.size())).corner_radius(12.0).paint_at(ui, img);
+            egui::Image::new((preview.unwrap_or(tex).id(), img.size())).corner_radius(12.0).paint_at(ui, img);
         }
         None => {
             ui.painter().rect_filled(img, 12.0, theme::raised());
@@ -608,20 +644,20 @@ fn clip_tile(ui: &mut egui::Ui, thumbs: &crate::thumbs::Thumbs, c: &ClipEntry, w
     if let Some((_, d)) = &thumb {
         theme::overlay_badge(
             ui,
-            img.right_bottom() + egui::vec2(-8.0, -8.0),
-            egui::Align2::RIGHT_BOTTOM,
+            img.right_top() + egui::vec2(-8.0, 8.0),
+            egui::Align2::RIGHT_TOP,
             &fmt_duration(*d),
             theme::semibold(12.0),
             theme::text(),
         );
     }
 
-    // hover: dim + Edit / Play
+    // hover: Edit and Play in the bottom corners, clear of the picture
     let mut on_button = false;
     if hovered {
-        ui.painter().rect_filled(img, 12.0, theme::scrim(0.42));
-        let edit_r = egui::Rect::from_center_size(img.center() - egui::vec2(26.0, 0.0), egui::vec2(84.0, 38.0));
-        let play_r = egui::Rect::from_center_size(img.center() + egui::vec2(44.0, 0.0), egui::vec2(38.0, 38.0));
+        a.hovered = true;
+        let edit_r = egui::Align2::LEFT_BOTTOM.anchor_size(img.left_bottom() + egui::vec2(8.0, -8.0), egui::vec2(80.0, 34.0));
+        let play_r = egui::Align2::RIGHT_BOTTOM.anchor_size(img.right_bottom() - egui::vec2(8.0, 8.0), egui::vec2(34.0, 34.0));
         let er = ui.interact(edit_r, id.with("edit"), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
         let pr = ui
             .interact(play_r, id.with("play"), egui::Sense::click())
@@ -700,7 +736,11 @@ fn clip_tile(ui: &mut egui::Ui, thumbs: &crate::thumbs::Thumbs, c: &ClipEntry, w
             a.open = true;
         }
     }
-    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(c.path.file_name().unwrap_or_default().to_string_lossy());
+    let mut resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if !ui.rect_contains_pointer(img) {
+        // the file name, but not over the playing preview
+        resp = resp.on_hover_text(c.path.file_name().unwrap_or_default().to_string_lossy());
+    }
     resp.context_menu(|ui| {
         if ui.button(format!("{}  Edit", icon::SCISSORS)).clicked() {
             a.open = true;

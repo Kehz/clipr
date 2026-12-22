@@ -248,6 +248,8 @@ pub struct ClipApp {
     /// Log length when the user dismissed the error box (older errors stay hidden).
     errors_dismissed: usize,
     thumbs: crate::thumbs::Thumbs,
+    /// Plays in the thumbnail the mouse is on, in the Clips tab.
+    hover: Option<crate::hover_preview::HoverPreview>,
     ed: EditorUi,
     ctx: egui::Context,
     // tray / background
@@ -430,6 +432,7 @@ impl ClipApp {
             rec_started: None,
             errors_dismissed: 0,
             thumbs,
+            hover: None,
             ed: EditorUi {
                 tl: Timeline::default(),
                 playhead: 0.0,
@@ -1711,6 +1714,7 @@ impl eframe::App for ClipApp {
         // Fade (and nudge up) the page content for a moment whenever the tab changes.
         if self.tab != self.shown_tab {
             self.shown_tab = self.tab;
+            self.hover = None;
             self.tab_changed = Some(Instant::now());
         }
         let fade = match self.tab_changed {

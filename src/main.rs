@@ -6,6 +6,7 @@ mod audio;
 mod config;
 mod editor;
 mod ffmpeg;
+mod hover_preview;
 mod logfile;
 mod popup;
 mod preview_audio;
