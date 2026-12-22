@@ -512,7 +512,12 @@ impl ClipApp {
                 }
                 self.toast = Some((out, Instant::now()));
                 let what = if paths.len() == 1 { "the original" } else { "the originals" };
-                self.msg(format!("Exported, and moved {what} to the Recycle Bin."), false);
+                let copied = match &self.ed.export.lock().unwrap().copied {
+                    Some(Ok(())) => " Copied, too.",
+                    Some(Err(_)) => " Couldn't copy it.",
+                    None => "",
+                };
+                self.msg(format!("Exported, and moved {what} to the Recycle Bin.{copied}"), false);
                 self.refresh_clips();
             }
             Err(_) if tries < 5 => {

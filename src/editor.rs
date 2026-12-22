@@ -213,6 +213,8 @@ pub struct ExportOpts {
     pub source: Option<String>,
     /// Clips to delete once the export is saved and checked.
     pub delete_after: Vec<PathBuf>,
+    /// Put the finished video on the clipboard.
+    pub copy_after: bool,
 }
 
 #[derive(Default)]
@@ -223,6 +225,8 @@ pub struct ExportState {
     /// Set with a good result when the originals should go: the clips that are safe to delete
     /// now, or why they're kept.
     pub originals: Option<Result<Vec<PathBuf>, String>>,
+    /// Set when the finished video should go on the clipboard: whether it did.
+    pub copied: Option<Result<(), String>>,
     child: Option<Child>,
 }
 
@@ -431,6 +435,11 @@ pub fn start_export(tools: &Tools, tl: &Timeline, o: ExportOpts, state: SharedEx
                     let ok = check_export(&tools, &o.out, total).map(|()| o.delete_after.clone());
                     state.lock().unwrap().originals = Some(ok);
                 }
+                if o.copy_after {
+                    // from here, so it also works while the window is minimized
+                    let copied = crate::winutil::copy_files_to_clipboard(std::slice::from_ref(&o.out));
+                    state.lock().unwrap().copied = Some(copied);
+                }
                 finish(Ok(o.out.clone()))
             }
             _ => {
@@ -476,6 +485,7 @@ mod tests {
             game: None,
             source: None,
             delete_after: tl.used_files(),
+            copy_after: false,
         };
         let export = |o: ExportOpts| {
             let st = SharedExport::default();
@@ -530,6 +540,7 @@ mod tests {
             game: Some("Test Game".into()),
             source: Some("Monitor 1".into()),
             delete_after: Vec::new(),
+            copy_after: false,
         };
         let cases = vec![
             base.clone(),

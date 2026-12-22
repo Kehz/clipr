@@ -1788,6 +1788,7 @@ fn capture_settings(c: &Config) -> Config {
         game_popup: d.game_popup,
         clips_in_folders: d.clips_in_folders,
         delete_original: d.delete_original,
+        copy_export: d.copy_export,
         theme: d.theme,
         hotkey_save_replay: d.hotkey_save_replay,
         hotkey_toggle_record: d.hotkey_toggle_record,

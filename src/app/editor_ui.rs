@@ -467,6 +467,9 @@ impl ClipApp {
                         let st = ed.export.lock().unwrap();
                         let label =
                             if ed.tl.used_files().len() > 1 { "Delete the original clips after" } else { "Delete the original after" };
+                        ui.add_enabled_ui(!st.running, |ui| theme::checkbox(ui, &mut self.cfg.copy_export, "Copy it after"))
+                            .inner
+                            .on_hover_text("Puts the finished video on your clipboard, ready to paste in a chat or folder.");
                         ui.add_enabled_ui(!st.running, |ui| theme::checkbox(ui, &mut self.cfg.delete_original, label))
                             .inner
                             .on_hover_text("Moves it to the Recycle Bin once the export is saved.");
@@ -509,8 +512,12 @@ impl ClipApp {
                                 Some(Ok(p)) => {
                                     let size = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
                                     ui.add_space(4.0);
-                                    let saved = format!("{}  Saved · {}", icon::CHECK_CIRCLE, fmt_size(size));
+                                    let done = if matches!(st.copied, Some(Ok(()))) { "Saved and copied" } else { "Saved" };
+                                    let saved = format!("{}  {done} · {}", icon::CHECK_CIRCLE, fmt_size(size));
                                     ui.label(RichText::new(saved).size(13.0).color(theme::accent())).on_hover_text(p.display().to_string());
+                                    if let Some(Err(e)) = &st.copied {
+                                        ui.label(RichText::new("Couldn't copy it").size(13.0).color(theme::amber())).on_hover_text(e);
+                                    }
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 4.0;
                                         if theme::button(ui, Some(icon::PLAY), "Play", Kind::Grey, true).clicked() {
@@ -867,6 +874,7 @@ impl ClipApp {
                 fast_copy: ed.fast_copy,
                 game,
                 source: ed.tl.sources[ed.tl.pieces[0].src].info.source.clone(),
+                copy_after: self.cfg.copy_export,
                 delete_after: if self.cfg.delete_original { ed.tl.used_files() } else { Vec::new() },
             };
             ed.export_of = ed.tl.sources.first().map(|s| s.file.clone());
