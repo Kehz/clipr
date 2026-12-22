@@ -11,9 +11,9 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 // ------------------------------------------------------------------ colours
 //
-// The dark themes share the same steps of lightness and strength and only differ in hue, so
-// they feel related. The accent also means "all good"; red is kept for recording, deleting
-// and errors.
+// The dark themes with a hue share the same steps of lightness and strength, so they feel
+// related. Slate and Graphite are plain grays, like a code editor's. The accent also means "all
+// good"; red is kept for recording, deleting and errors.
 
 macro_rules! palette {
     ($($(#[$doc:meta])* $name:ident),* $(,)?) => {
@@ -71,11 +71,13 @@ pub enum Theme {
     Ember,
     Moss,
     Dusk,
+    Slate,
+    Graphite,
     Daylight,
 }
 
 impl Theme {
-    pub const ALL: [Theme; 5] = [Theme::Petrol, Theme::Ember, Theme::Moss, Theme::Dusk, Theme::Daylight];
+    pub const ALL: [Theme; 7] = [Theme::Petrol, Theme::Ember, Theme::Moss, Theme::Dusk, Theme::Slate, Theme::Graphite, Theme::Daylight];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -83,6 +85,8 @@ impl Theme {
             Theme::Ember => "Ember",
             Theme::Moss => "Moss",
             Theme::Dusk => "Dusk",
+            Theme::Slate => "Slate",
+            Theme::Graphite => "Graphite",
             Theme::Daylight => "Daylight",
         }
     }
@@ -100,7 +104,7 @@ impl From<String> for Theme {
 }
 
 /// In the order of `Theme`.
-static PALETTES: [Palette; 5] = [
+static PALETTES: [Palette; 7] = [
     // Petrol
     Palette {
         dark: true,
@@ -198,6 +202,58 @@ static PALETTES: [Palette; 5] = [
         accent: hex(0xC2B6F9),
         accent_hover: hex(0xD3CBFE),
         on_accent: hex(0x1B1828),
+        red: hex(0xFF5F57),
+        red_text: hex(0xFF867F),
+        red_fill: hex(0xD5322F),
+        red_fill_hover: hex(0xE04541),
+        amber: hex(0xEBCF7A),
+        blue: hex(0x8ABCFF),
+    },
+    // Slate
+    Palette {
+        dark: true,
+        bg: hex(0x2B2B2B),
+        surface: hex(0x353535),
+        input: hex(0x2F2F2F),
+        surface2: hex(0x3E3E3E),
+        raised: hex(0x494949),
+        raised_hover: hex(0x575757),
+        border: hex(0x404040),
+        border2: hex(0x595959),
+        pressed: hex(0x666666),
+        disabled: hex(0x858585),
+        text: hex(0xF0F0F0),
+        muted: hex(0xBABABA),
+        subtle: hex(0xD8D8D8),
+        accent: hex(0x8CC0F8),
+        accent_hover: hex(0xAFD4FB),
+        on_accent: hex(0x0B1A2B),
+        red: hex(0xFF5F57),
+        red_text: hex(0xFF867F),
+        red_fill: hex(0xD5322F),
+        red_fill_hover: hex(0xE04541),
+        amber: hex(0xEBCF7A),
+        blue: hex(0x8ABCFF),
+    },
+    // Graphite
+    Palette {
+        dark: true,
+        bg: hex(0x181818),
+        surface: hex(0x212121),
+        input: hex(0x1B1B1B),
+        surface2: hex(0x2A2A2A),
+        raised: hex(0x333333),
+        raised_hover: hex(0x414141),
+        border: hex(0x2B2B2B),
+        border2: hex(0x434343),
+        pressed: hex(0x505050),
+        disabled: hex(0x707070),
+        text: hex(0xECECEC),
+        muted: hex(0xA6A6A6),
+        subtle: hex(0xCECECE),
+        accent: hex(0xD6D6D6),
+        accent_hover: hex(0xF2F2F2),
+        on_accent: hex(0x181818),
         red: hex(0xFF5F57),
         red_text: hex(0xFF867F),
         red_fill: hex(0xD5322F),

@@ -38,7 +38,7 @@ You can change these keys, and how far back a clip goes, whenever you like.
 - **Find clips** by game or by name. Kept names them after the game you were playing.
 - **Edit clips:** trim the ends, cut out the boring parts, or join several clips together.
 - **Share clips:** pick a file size, such as under 10 MB for Discord, and Kept makes the clip fit.
-- **Look how you like,** with five color themes: Petrol, Ember, Moss, Dusk and Daylight.
+- **Look how you like,** with seven color themes: Petrol, Ember, Moss, Dusk, Slate, Graphite and Daylight.
 
 ## Editing keys
 
