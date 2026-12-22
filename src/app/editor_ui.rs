@@ -467,7 +467,7 @@ impl ClipApp {
                         let st = ed.export.lock().unwrap();
                         let label =
                             if ed.tl.used_files().len() > 1 { "Delete the original clips after" } else { "Delete the original after" };
-                        ui.add_enabled_ui(!st.running, |ui| theme::checkbox(ui, &mut self.cfg.copy_export, "Copy it after"))
+                        ui.add_enabled_ui(!st.running, |ui| theme::checkbox(ui, &mut self.cfg.copy_export, "Copy to clipboard"))
                             .inner
                             .on_hover_text("Puts the finished video on your clipboard, ready to paste in a chat or folder.");
                         ui.add_enabled_ui(!st.running, |ui| theme::checkbox(ui, &mut self.cfg.delete_original, label))

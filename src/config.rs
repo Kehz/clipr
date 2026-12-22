@@ -72,7 +72,7 @@ pub struct Config {
     pub clips_in_folders: bool,
     /// The editor's "Delete the original after" checkbox, as it was last left.
     pub delete_original: bool,
-    /// The editor's "Copy it after" checkbox, as it was last left.
+    /// The editor's "Copy to clipboard" checkbox, as it was last left.
     pub copy_export: bool,
     /// Colours of the app.
     pub theme: crate::theme::Theme,
