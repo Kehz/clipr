@@ -43,6 +43,8 @@ pub enum Event {
     ClipsSorted,
     /// The capture process ended (normally or not).
     Stopped,
+    /// The PC's screen turned off (`false`) or on again (`true`).
+    Screen(bool),
     /// The capture can't keep audio in step any more (e.g. after the PC slept): restart it.
     Restart(String),
 }

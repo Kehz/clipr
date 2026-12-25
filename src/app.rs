@@ -283,8 +283,12 @@ pub struct ClipApp {
     capture_monitor: Option<u32>,
     last_monitor_check: Option<Instant>,
     restart_after_stop: bool,
-    /// The replay buffer couldn't start because an audio device wasn't ready: when to try again,
-    /// and how many tries so far.
+    /// When the screen turned off (`None` while it's on).
+    screen_off_since: Option<Instant>,
+    /// Replay is on, but its capture is stopped until the screen is back on.
+    screen_paused: bool,
+    /// When to start the replay buffer again, and how many tries so far: an audio device wasn't
+    /// ready, or the screen has just come back on.
     audio_retry: Option<(Instant, u32)>,
     /// The settings the running capture was started with, to spot changes that need a restart.
     rec_cfg: Option<Config>,
@@ -372,6 +376,13 @@ impl ClipApp {
             let ctx = ctx.clone();
             winutil::on_second_instance(move || {
                 let _ = tray_tx.send(TrayCmd::Show);
+                ctx.request_repaint();
+            });
+        }
+        {
+            let (tx, ctx) = (events_tx.clone(), ctx.clone());
+            winutil::on_screen_power(move |on| {
+                let _ = tx.send(Event::Screen(on));
                 ctx.request_repaint();
             });
         }
@@ -490,6 +501,8 @@ impl ClipApp {
             capture_monitor: None,
             last_monitor_check: None,
             restart_after_stop: false,
+            screen_off_since: None,
+            screen_paused: false,
             audio_retry: None,
             rec_cfg: None,
             settings_changed_at: None,
@@ -585,6 +598,7 @@ impl ClipApp {
                 if self.replay_running() {
                     self.stop_capture()
                 } else {
+                    self.screen_off_since = None; // someone is here, whatever Windows said last
                     self.start_replay()
                 }
             }
@@ -593,8 +607,9 @@ impl ClipApp {
 
     // ---------------------------------------------------------------- capture control
 
+    /// Replay is on (also while it's paused because the screen is off).
     fn replay_running(&self) -> bool {
-        self.rec.is_some() && !self.auto_stop
+        self.screen_paused || (self.rec.is_some() && !self.auto_stop)
     }
 
     fn manual_running(&self) -> bool {
@@ -672,6 +687,7 @@ impl ClipApp {
         let monitor = cfg.monitor_index;
         match Recorder::start(tools, cfg, encoder.clone(), self.events_tx.clone()) {
             Ok(r) => {
+                self.screen_paused = false;
                 self.rec = Some(r);
                 self.rec_cfg = Some(self.cfg.clone());
                 self.capture_monitor = Some(monitor);
@@ -699,6 +715,11 @@ impl ClipApp {
             return;
         }
         self.auto_stop = false;
+        self.screen_paused = self.screen_off_since.is_some();
+        if self.screen_paused {
+            self.msg("The screen is off: replay is paused until it's back on.", false);
+            return;
+        }
         if self.start_recorder() {
             self.msg(format!("Replay is on: the last {} are kept.", fmt_len(self.cfg.replay_seconds)), false);
         }
@@ -711,6 +732,12 @@ impl ClipApp {
                 r.save_replay(name, game);
                 self.saving_secs = (!self.manual_running()).then_some(r.buffered_secs());
                 self.msg("Saving replay…", false);
+            }
+            _ if self.screen_paused => {
+                self.msg("Replay was paused while the screen was off, so there was nothing to save. Turning it back on.", true);
+                // The key press means the screen is on, so don't wait to be told.
+                self.nothing_saved("Replay was paused while the screen was off");
+                self.screen_changed(true);
             }
             _ => {
                 self.msg("Replay is off. Turn it on first.", true);
@@ -747,7 +774,7 @@ impl ClipApp {
         } else {
             let was_running = self.rec.is_some();
             if !was_running {
-                self.auto_stop = true;
+                self.auto_stop = !self.screen_paused; // paused replay carries on after the recording
                 if !self.start_recorder() {
                     self.auto_stop = false;
                     return;
@@ -773,10 +800,43 @@ impl ClipApp {
         (name, game)
     }
 
+    fn screen_changed(&mut self, on: bool) {
+        if !on {
+            self.screen_off_since.get_or_insert_with(Instant::now); // `pause_while_screen_off` takes it from here
+            return;
+        }
+        self.screen_off_since = None;
+        if self.screen_paused {
+            // Give the monitor a moment to come back before capturing it.
+            self.audio_retry = Some((Instant::now() + Duration::from_secs(2), 0));
+            self.ctx.request_repaint_after(Duration::from_millis(500));
+        }
+    }
+
+    /// Stop capturing for the replay buffer once the screen has been off for a minute. Windows
+    /// sends no picture then, so there is nothing to keep, and the capture would only stall and
+    /// restart over and over. Shorter than that, the buffer is kept in case someone comes
+    /// straight back. A manual recording is never paused.
+    fn pause_while_screen_off(&mut self) {
+        const WAIT: Duration = Duration::from_secs(60);
+        let Some(since) = self.screen_off_since else { return };
+        if self.rec.is_none() || self.auto_stop || self.manual_running() {
+            return;
+        }
+        let off_for = since.elapsed();
+        if off_for < WAIT {
+            self.ctx.request_repaint_after(WAIT - off_for);
+            return;
+        }
+        self.msg("The screen is off: pausing replay until it's back on.", false);
+        self.stop_capture();
+        self.screen_paused = true;
+    }
+
     /// Auto monitor: if a fullscreen game is on a different monitor than the one being captured,
     /// restart the replay buffer there. Checked every couple of seconds.
     fn follow_game_monitor(&mut self) {
-        if !(self.cfg.auto_monitor && self.cfg.target == CaptureTarget::Monitor && self.replay_running() && !self.manual_running()) {
+        if self.rec.is_none() || self.cfg.target != CaptureTarget::Monitor || self.manual_running() {
             return;
         }
         if self.last_monitor_check.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
@@ -796,7 +856,7 @@ impl ClipApp {
     /// restart per slider step or typed letter), and never cuts off a manual recording: in that
     /// case the restart happens once the recording ends.
     fn auto_restart_buffer(&mut self) {
-        if !self.replay_running() || self.manual_running() || self.stopping.is_some() || self.restart_after_stop {
+        if self.rec.is_none() || self.auto_stop || self.manual_running() || self.stopping.is_some() || self.restart_after_stop {
             return;
         }
         let Some(started_with) = &self.rec_cfg else { return };
@@ -815,6 +875,8 @@ impl ClipApp {
     }
 
     fn stop_capture(&mut self) {
+        self.screen_paused = false;
+        self.audio_retry = None;
         if let Some(r) = self.rec.take() {
             r.shutdown();
             self.stopping = Some(r);
@@ -836,6 +898,7 @@ impl ClipApp {
                         self.nothing_saved("Open Kept to see what went wrong");
                     }
                 }
+                Event::Screen(on) => self.screen_changed(on),
                 Event::Restart(s) => {
                     if self.rec.is_some() && self.stopping.is_none() && !self.restart_after_stop {
                         self.msg(s, false);
@@ -1664,8 +1727,9 @@ impl eframe::App for ClipApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_events();
         self.retry_audio_start();
+        self.pause_while_screen_off();
         self.delete_originals();
-        if self.cfg.auto_monitor && self.replay_running() {
+        if self.cfg.auto_monitor && self.rec.is_some() && !self.auto_stop {
             self.follow_game_monitor();
             ctx.request_repaint_after(Duration::from_secs(2)); // keep checking, even in the tray
         }

@@ -108,6 +108,8 @@ impl ClipApp {
                 egui::Image::new((tex.id(), rect.size())).uv(uv).corner_radius(16.0).paint_at(ui, rect);
             }
             _ if self.rec.is_some() => theme::empty_state(ui, rect, icon::MONITOR, "Starting capture…"),
+            _ if replay && self.screen_off_since.is_none() => theme::empty_state(ui, rect, icon::MONITOR, "Starting capture…"),
+            _ if replay => theme::empty_state(ui, rect, icon::MONITOR, "Paused while the screen is off"),
             _ => {
                 let (c, p) = (rect.center(), ui.painter());
                 p.text(c - egui::vec2(0.0, 40.0), egui::Align2::CENTER_CENTER, icon::MONITOR, theme::regular(36.0), theme::muted());

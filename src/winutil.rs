@@ -377,6 +377,45 @@ pub fn list_monitors() -> Vec<Monitor> {
     Vec::new()
 }
 
+/// Calls `f` with whether the screen is on: once right away, then each time Windows turns it off
+/// or on. Windows does the telling, so this costs nothing in between.
+#[cfg(windows)]
+pub fn on_screen_power(f: impl Fn(bool) + Send + Sync + 'static) {
+    use windows_sys::Win32::System::Power::{DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS, POWERBROADCAST_SETTING, PowerSettingRegisterNotification};
+    use windows_sys::Win32::System::SystemServices::GUID_CONSOLE_DISPLAY_STATE;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{DEVICE_NOTIFY_CALLBACK, PBT_POWERSETTINGCHANGE};
+
+    type Callback = Box<dyn Fn(bool) + Send + Sync>;
+
+    unsafe extern "system" fn changed(context: *const core::ffi::c_void, kind: u32, setting: *const core::ffi::c_void) -> u32 {
+        if kind == PBT_POWERSETTINGCHANGE && !setting.is_null() {
+            unsafe {
+                let state = (*(setting as *const POWERBROADCAST_SETTING)).Data[0];
+                (*(context as *const Callback))(state != 0); // 0 off, 1 on, 2 dimmed
+            }
+        }
+        0
+    }
+
+    // Both live as long as Kept does.
+    let callback: Callback = Box::new(f);
+    let callback: &'static Callback = Box::leak(Box::new(callback));
+    let params = Box::leak(Box::new(DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS {
+        Callback: Some(changed),
+        Context: callback as *const Callback as *mut core::ffi::c_void,
+    }));
+    let mut handle = std::ptr::null_mut();
+    let err = unsafe {
+        PowerSettingRegisterNotification(&GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_CALLBACK, params as *mut _ as _, &mut handle)
+    };
+    if err != 0 {
+        crate::logfile::write(&format!("Can't tell when the screen turns off (error {err})."), true);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn on_screen_power(_f: impl Fn(bool) + Send + Sync + 'static) {}
+
 // ------------------------------------------------------------ the game in front
 
 /// The app in the foreground (normally the game you're playing when you press a hotkey).
@@ -570,6 +609,19 @@ pub fn copy_files_to_clipboard(_paths: &[std::path::PathBuf]) -> Result<(), Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Windows reports the screen's state as soon as we ask to be told about it.
+    #[cfg(windows)]
+    #[test]
+    fn screen_power_is_reported() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx = std::sync::Mutex::new(tx);
+        super::on_screen_power(move |on| {
+            let _ = tx.lock().unwrap().send(on);
+        });
+        let on = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("no report from Windows");
+        println!("screen on: {on}");
+    }
 
     #[test]
     fn old_exe_name_hands_over() {
